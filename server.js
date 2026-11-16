@@ -1,0 +1,780 @@
+'use strict';
+/*
+ * PharmaCare Record — community pharmacy consultation & intervention records.
+ * Zero dependencies: Node.js 22.13+ (uses the built-in node:sqlite module).
+ *
+ *   node server.js            -> http://localhost:3000
+ *   PORT, HOST, DATA_DIR      -> environment overrides (see README)
+ */
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST || '127.0.0.1';
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const SESSION_HOURS = 12;
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const db = new DatabaseSync(path.join(DATA_DIR, 'pharmacy.db'));
+
+db.exec(`
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY,
+  username TEXT UNIQUE NOT NULL COLLATE NOCASE,
+  full_name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  licence_no TEXT NOT NULL DEFAULT '',
+  pass_hash TEXT NOT NULL,
+  salt TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS patients (
+  id INTEGER PRIMARY KEY,
+  full_name TEXT NOT NULL,
+  dob TEXT NOT NULL DEFAULT '',
+  sex TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  allergies TEXT NOT NULL DEFAULT '',
+  conditions TEXT NOT NULL DEFAULT '',
+  insurer TEXT NOT NULL DEFAULT '',
+  insurance_no TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  created_by INTEGER NOT NULL
+);
+
+-- A consultation / intervention record. Written once, never changed.
+CREATE TABLE IF NOT EXISTS encounters (
+  id INTEGER PRIMARY KEY,
+  ref TEXT UNIQUE NOT NULL,
+  patient_id INTEGER NOT NULL REFERENCES patients(id),
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  recorded_at TEXT NOT NULL,
+  encounter_at TEXT NOT NULL,
+  type TEXT NOT NULL,
+  payer TEXT NOT NULL,
+  total REAL NOT NULL DEFAULT 0,
+  content TEXT NOT NULL,
+  content_hash TEXT NOT NULL
+);
+
+-- Corrections and later notes are appended, never merged into the original.
+CREATE TABLE IF NOT EXISTS addenda (
+  id INTEGER PRIMARY KEY,
+  encounter_id INTEGER NOT NULL REFERENCES encounters(id),
+  user_id INTEGER NOT NULL,
+  author TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  text TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS claims (
+  encounter_id INTEGER PRIMARY KEY REFERENCES encounters(id),
+  status TEXT NOT NULL,
+  amount_paid REAL NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  updated_by INTEGER NOT NULL
+);
+
+-- Hash-chained log of everything that happens. Each row seals the one before it.
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY,
+  at TEXT NOT NULL,
+  user_id INTEGER,
+  username TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  entity TEXT NOT NULL DEFAULT '',
+  entity_id INTEGER,
+  detail TEXT NOT NULL,
+  prev_hash TEXT NOT NULL,
+  hash TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_enc_patient ON encounters(patient_id);
+CREATE INDEX IF NOT EXISTS idx_enc_at ON encounters(encounter_at);
+CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity, entity_id);
+
+CREATE TRIGGER IF NOT EXISTS enc_no_update BEFORE UPDATE ON encounters
+  BEGIN SELECT RAISE(ABORT, 'consultation records cannot be changed'); END;
+CREATE TRIGGER IF NOT EXISTS enc_no_delete BEFORE DELETE ON encounters
+  BEGIN SELECT RAISE(ABORT, 'consultation records cannot be deleted'); END;
+CREATE TRIGGER IF NOT EXISTS add_no_update BEFORE UPDATE ON addenda
+  BEGIN SELECT RAISE(ABORT, 'addenda cannot be changed'); END;
+CREATE TRIGGER IF NOT EXISTS add_no_delete BEFORE DELETE ON addenda
+  BEGIN SELECT RAISE(ABORT, 'addenda cannot be deleted'); END;
+CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
+  BEGIN SELECT RAISE(ABORT, 'the audit log cannot be changed'); END;
+CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log
+  BEGIN SELECT RAISE(ABORT, 'the audit log cannot be changed'); END;
+`);
+
+// ---------------------------------------------------------------- helpers
+
+const TYPES = [
+  'Minor ailment consultation',
+  'Prescription intervention',
+  'Medication review / counselling',
+  'Health screening / monitoring',
+  'Referral',
+  'First aid / emergency care',
+  'Other',
+];
+const PAYERS = ['Cash', 'Insurance', 'No charge'];
+const CLAIM_STATUSES = ['Not submitted', 'Submitted', 'Paid', 'Part paid', 'Rejected'];
+const ROLES = ['admin', 'pharmacist', 'staff'];
+
+const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+const now = () => new Date().toISOString();
+
+/** JSON with keys sorted, so the same record always hashes to the same value. */
+function canonical(v) {
+  if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}';
+  }
+  return JSON.stringify(v === undefined ? null : v);
+}
+
+const auditHash = (r) =>
+  sha(JSON.stringify([r.prev_hash, r.at, r.user_id ?? null, r.username, r.action, r.entity, r.entity_id ?? null, r.detail]));
+
+function audit(user, action, entity, entityId, detail) {
+  const last = db.prepare('SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1').get();
+  const row = {
+    prev_hash: last ? last.hash : 'GENESIS',
+    at: now(),
+    user_id: user ? user.id : null,
+    username: user ? user.username : '',
+    action,
+    entity: entity || '',
+    entity_id: entityId ?? null,
+    detail: canonical(detail || {}),
+  };
+  row.hash = auditHash(row);
+  db.prepare(
+    'INSERT INTO audit_log (at,user_id,username,action,entity,entity_id,detail,prev_hash,hash) VALUES (?,?,?,?,?,?,?,?,?)'
+  ).run(row.at, row.user_id, row.username, row.action, row.entity, row.entity_id, row.detail, row.prev_hash, row.hash);
+}
+
+function tx(fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const out = fn();
+    db.exec('COMMIT');
+    return out;
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+}
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const bad = (msg) => new HttpError(400, msg);
+
+const str = (v, max = 4000) => (v === undefined || v === null ? '' : String(v)).trim().slice(0, max);
+const num = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : 0;
+};
+
+function hashPassword(password, salt) {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+function checkPassword(pw) {
+  if (typeof pw !== 'string' || pw.length < 8) throw bad('Password must be at least 8 characters.');
+}
+
+function getSettings() {
+  const out = {};
+  for (const r of db.prepare('SELECT key, value FROM settings').all()) out[r.key] = r.value;
+  return out;
+}
+const SETTING_KEYS = ['pharmacy_name', 'pharmacy_address', 'pharmacy_phone', 'pharmacy_licence', 'currency', 'default_fee'];
+function saveSettings(body) {
+  const up = db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  for (const k of SETTING_KEYS) if (body[k] !== undefined) up.run(k, str(body[k], 300));
+}
+
+const publicUser = (u) => u && { id: u.id, username: u.username, full_name: u.full_name, role: u.role, licence_no: u.licence_no, active: u.active };
+
+// ---------------------------------------------------------------- sessions
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of (req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function currentUser(req) {
+  const token = parseCookies(req).sid;
+  if (!token) return null;
+  const s = db.prepare('SELECT * FROM sessions WHERE token_hash = ?').get(sha(token));
+  if (!s || s.expires_at < Date.now()) return null;
+  const u = db.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(s.user_id);
+  return u || null;
+}
+
+function startSession(req, res, userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
+  db.prepare('INSERT INTO sessions (token_hash,user_id,expires_at) VALUES (?,?,?)').run(
+    sha(token), userId, Date.now() + SESSION_HOURS * 3600 * 1000
+  );
+  const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_HOURS * 3600}${secure}`);
+}
+
+const loginAttempts = new Map(); // username -> { count, until }
+function checkThrottle(name) {
+  const a = loginAttempts.get(name);
+  if (a && a.count >= 5 && a.until > Date.now()) throw new HttpError(429, 'Too many failed attempts. Try again in a few minutes.');
+  if (a && a.until <= Date.now()) loginAttempts.delete(name);
+}
+function failedLogin(name) {
+  const a = loginAttempts.get(name) || { count: 0, until: 0 };
+  a.count += 1;
+  a.until = Date.now() + 5 * 60 * 1000;
+  loginAttempts.set(name, a);
+}
+
+// ---------------------------------------------------------------- records
+
+const TEXT_FIELDS = [
+  'informant', 'complaint', 'duration', 'history', 'current_meds', 'allergy_check', 'pregnancy', 'red_flags',
+  'bp', 'pulse', 'temp', 'glucose', 'weight', 'assessment',
+  'rx_prescriber', 'rx_facility', 'rx_problem_type', 'rx_problem', 'rx_action', 'rx_response',
+  'advice', 'referral_to', 'referral_reason', 'follow_up', 'outcome', 'insurer', 'insurance_no',
+];
+const BOOL_FIELDS = ['red_flags_screened', 'consent', 'referred', 'rx_prescriber_contacted'];
+
+function cleanPatient(b) {
+  const p = {
+    full_name: str(b.full_name, 200),
+    dob: str(b.dob, 10),
+    sex: str(b.sex, 20),
+    phone: str(b.phone, 40),
+    address: str(b.address, 300),
+    allergies: str(b.allergies, 500),
+    conditions: str(b.conditions, 500),
+    insurer: str(b.insurer, 200),
+    insurance_no: str(b.insurance_no, 100),
+  };
+  if (!p.full_name) throw bad('Patient name is required.');
+  if (p.dob && !/^\d{4}-\d{2}-\d{2}$/.test(p.dob)) throw bad('Date of birth is not a valid date.');
+  return p;
+}
+
+function createEncounter(user, b) {
+  const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(Number(b.patient_id));
+  if (!patient) throw bad('Choose a patient first.');
+  const type = str(b.type, 80);
+  if (!TYPES.includes(type)) throw bad('Choose the type of consultation.');
+  const payer = str(b.payer, 30) || 'Cash';
+  if (!PAYERS.includes(payer)) throw bad('Choose who is paying.');
+
+  const data = {};
+  for (const f of TEXT_FIELDS) data[f] = str(b[f]);
+  for (const f of BOOL_FIELDS) data[f] = b[f] === true;
+  if (!data.complaint && !data.rx_problem) throw bad('Describe the presenting complaint or the problem identified.');
+
+  data.medicines = (Array.isArray(b.medicines) ? b.medicines : [])
+    .slice(0, 40)
+    .map((m) => ({ name: str(m.name, 200), strength: str(m.strength, 100), directions: str(m.directions, 300), qty: str(m.qty, 40) }))
+    .filter((m) => m.name);
+  data.minutes = Math.round(num(b.minutes));
+  data.fee_consult = num(b.fee_consult);
+  data.fee_medicines = num(b.fee_medicines);
+  const total = Math.round((data.fee_consult + data.fee_medicines) * 100) / 100;
+
+  const recordedAt = now();
+  let encounterAt = recordedAt;
+  if (b.encounter_at) {
+    const d = new Date(b.encounter_at);
+    if (isNaN(d)) throw bad('Consultation date/time is not valid.');
+    if (d.getTime() > Date.now() + 5 * 60 * 1000) throw bad('Consultation date/time cannot be in the future.');
+    encounterAt = d.toISOString();
+  }
+
+  return tx(() => {
+    const year = recordedAt.slice(0, 4);
+    const n = db.prepare("SELECT COUNT(*) AS c FROM encounters WHERE ref LIKE ?").get(`PCR-${year}-%`).c + 1;
+    const ref = `PCR-${year}-${String(n).padStart(6, '0')}`;
+    const content = canonical({
+      ref,
+      recorded_at: recordedAt,
+      encounter_at: encounterAt,
+      type,
+      payer,
+      total,
+      patient: {
+        id: patient.id, full_name: patient.full_name, dob: patient.dob, sex: patient.sex, phone: patient.phone,
+        allergies: patient.allergies, conditions: patient.conditions,
+      },
+      recorded_by: { id: user.id, full_name: user.full_name, role: user.role, licence_no: user.licence_no },
+      data,
+    });
+    const hash = sha(content);
+    const info = db.prepare(
+      'INSERT INTO encounters (ref,patient_id,user_id,recorded_at,encounter_at,type,payer,total,content,content_hash) VALUES (?,?,?,?,?,?,?,?,?,?)'
+    ).run(ref, patient.id, user.id, recordedAt, encounterAt, type, payer, total, content, hash);
+    const id = Number(info.lastInsertRowid);
+    db.prepare('INSERT INTO claims (encounter_id,status,updated_at,updated_by) VALUES (?,?,?,?)').run(id, 'Not submitted', recordedAt, user.id);
+    audit(user, 'record.create', 'encounter', id, { ref, content_hash: hash });
+    return { id, ref };
+  });
+}
+
+function encounterFilters(q) {
+  const where = [];
+  const args = [];
+  if (q.get('q')) {
+    where.push('(p.full_name LIKE ? OR e.ref LIKE ? OR e.content LIKE ?)');
+    const like = `%${q.get('q')}%`;
+    args.push(like, like, like);
+  }
+  if (q.get('from')) { where.push('e.encounter_at >= ?'); args.push(new Date(q.get('from') + 'T00:00:00').toISOString()); }
+  if (q.get('to')) { where.push('e.encounter_at <= ?'); args.push(new Date(q.get('to') + 'T23:59:59.999').toISOString()); }
+  if (q.get('type')) { where.push('e.type = ?'); args.push(q.get('type')); }
+  if (q.get('payer')) { where.push('e.payer = ?'); args.push(q.get('payer')); }
+  if (q.get('claim')) { where.push('c.status = ?'); args.push(q.get('claim')); }
+  if (q.get('patient')) { where.push('e.patient_id = ?'); args.push(Number(q.get('patient'))); }
+  return { sql: where.length ? 'WHERE ' + where.join(' AND ') : '', args };
+}
+
+function listEncounters(q, limit = 500) {
+  const f = encounterFilters(q);
+  return db.prepare(
+    `SELECT e.id, e.ref, e.encounter_at, e.recorded_at, e.type, e.payer, e.total, e.content,
+            p.full_name AS patient_name, e.patient_id,
+            c.status AS claim_status, c.amount_paid
+     FROM encounters e
+     JOIN patients p ON p.id = e.patient_id
+     LEFT JOIN claims c ON c.encounter_id = e.id
+     ${f.sql} ORDER BY e.encounter_at DESC, e.id DESC LIMIT ?`
+  ).all(...f.args, limit).map((r) => {
+    const c = JSON.parse(r.content);
+    delete r.content;
+    return {
+      ...r,
+      summary: c.data.complaint || c.data.rx_problem,
+      assessment: c.data.assessment,
+      pharmacist: c.recorded_by.full_name,
+      licence_no: c.recorded_by.licence_no,
+      insurer: c.data.insurer,
+      insurance_no: c.data.insurance_no,
+      fee_consult: c.data.fee_consult,
+      fee_medicines: c.data.fee_medicines,
+      medicines: c.data.medicines.map((m) => [m.name, m.strength, m.qty && 'x' + m.qty].filter(Boolean).join(' ')).join('; '),
+    };
+  });
+}
+
+function verifyIntegrity() {
+  const problems = [];
+  const created = new Map(); // encounter id -> logged hash
+  const addendaLogged = new Map();
+  let prev = 'GENESIS';
+  let count = 0;
+  for (const r of db.prepare('SELECT * FROM audit_log ORDER BY id').all()) {
+    count += 1;
+    if (r.prev_hash !== prev) problems.push(`Audit entry #${r.id}: chain is broken (an entry before it was removed or altered).`);
+    if (auditHash(r) !== r.hash) problems.push(`Audit entry #${r.id}: contents do not match its seal.`);
+    prev = r.hash;
+    if (r.action === 'record.create') created.set(r.entity_id, JSON.parse(r.detail).content_hash);
+    if (r.action === 'addendum.create') addendaLogged.set(JSON.parse(r.detail).addendum_id, JSON.parse(r.detail).text_hash);
+  }
+  const encounters = db.prepare('SELECT id, ref, content, content_hash FROM encounters').all();
+  for (const e of encounters) {
+    if (sha(e.content) !== e.content_hash) problems.push(`Record ${e.ref}: content has been altered since it was saved.`);
+    if (created.get(e.id) !== e.content_hash) problems.push(`Record ${e.ref}: does not match the audit log entry made when it was saved.`);
+    created.delete(e.id);
+  }
+  for (const id of created.keys()) problems.push(`A record (internal id ${id}) appears in the audit log but is missing from the database.`);
+  const addenda = db.prepare('SELECT id, encounter_id, text FROM addenda').all();
+  for (const a of addenda) {
+    if (addendaLogged.get(a.id) !== sha(a.text)) problems.push(`Addendum #${a.id}: text does not match the audit log.`);
+    addendaLogged.delete(a.id);
+  }
+  for (const id of addendaLogged.keys()) problems.push(`An addendum (internal id ${id}) is in the audit log but missing from the database.`);
+  return { ok: problems.length === 0, problems, records: encounters.length, addenda: addenda.length, audit_entries: count, seal: prev, checked_at: now() };
+}
+
+function csvCell(v) {
+  let s = v === null || v === undefined ? '' : String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; // stop spreadsheet formula injection
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+// ---------------------------------------------------------------- routes
+
+const routes = [];
+const route = (method, pattern, handler, opts = {}) => routes.push({ method, pattern, handler, ...opts });
+
+route('GET', '/api/state', (ctx) => {
+  const setupNeeded = db.prepare('SELECT COUNT(*) AS c FROM users').get().c === 0;
+  return {
+    setupNeeded,
+    user: publicUser(ctx.user),
+    settings: ctx.user ? getSettings() : { pharmacy_name: getSettings().pharmacy_name || '' },
+    lists: { types: TYPES, payers: PAYERS, claimStatuses: CLAIM_STATUSES, roles: ROLES },
+  };
+}, { open: true });
+
+route('POST', '/api/setup', (ctx) => {
+  const b = ctx.body;
+  if (db.prepare('SELECT COUNT(*) AS c FROM users').get().c > 0) throw new HttpError(403, 'Setup has already been completed.');
+  const username = str(b.username, 60);
+  const fullName = str(b.full_name, 200);
+  if (!str(b.pharmacy_name)) throw bad('Pharmacy name is required.');
+  if (!username || !fullName) throw bad('Your name and a username are required.');
+  checkPassword(b.password);
+  const id = tx(() => {
+    saveSettings({ currency: 'GHS', default_fee: '0', ...b });
+    const salt = crypto.randomBytes(16).toString('hex');
+    const info = db.prepare('INSERT INTO users (username,full_name,role,licence_no,pass_hash,salt,created_at) VALUES (?,?,?,?,?,?,?)')
+      .run(username, fullName, 'admin', str(b.licence_no, 100), hashPassword(b.password, salt), salt, now());
+    const uid = Number(info.lastInsertRowid);
+    audit({ id: uid, username }, 'system.setup', 'user', uid, { pharmacy_name: str(b.pharmacy_name, 300) });
+    return uid;
+  });
+  startSession(ctx.req, ctx.res, id);
+  return { ok: true };
+}, { open: true });
+
+route('POST', '/api/login', (ctx) => {
+  const username = str(ctx.body.username, 60).toLowerCase();
+  checkThrottle(username);
+  const u = db.prepare('SELECT * FROM users WHERE username = ? AND active = 1').get(username);
+  const given = Buffer.from(hashPassword(String(ctx.body.password || ''), u ? u.salt : 'x'), 'hex');
+  if (!u || !crypto.timingSafeEqual(given, Buffer.from(u.pass_hash, 'hex'))) {
+    failedLogin(username);
+    throw new HttpError(401, 'Wrong username or password.');
+  }
+  loginAttempts.delete(username);
+  startSession(ctx.req, ctx.res, u.id);
+  audit(u, 'user.login', 'user', u.id, {});
+  return { ok: true };
+}, { open: true });
+
+route('POST', '/api/logout', (ctx) => {
+  const token = parseCookies(ctx.req).sid;
+  if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha(token));
+  ctx.res.setHeader('Set-Cookie', 'sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+  return { ok: true };
+}, { open: true });
+
+// --- patients
+route('GET', '/api/patients', (ctx) => {
+  const q = `%${ctx.query.get('q') || ''}%`;
+  return db.prepare(
+    `SELECT p.*, (SELECT COUNT(*) FROM encounters e WHERE e.patient_id = p.id) AS visits
+     FROM patients p WHERE p.full_name LIKE ? OR p.phone LIKE ? OR p.insurance_no LIKE ?
+     ORDER BY p.full_name LIMIT 100`
+  ).all(q, q, q);
+});
+
+route('POST', '/api/patients', (ctx) => {
+  const p = cleanPatient(ctx.body);
+  return tx(() => {
+    const info = db.prepare(
+      'INSERT INTO patients (full_name,dob,sex,phone,address,allergies,conditions,insurer,insurance_no,created_at,created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)'
+    ).run(p.full_name, p.dob, p.sex, p.phone, p.address, p.allergies, p.conditions, p.insurer, p.insurance_no, now(), ctx.user.id);
+    const id = Number(info.lastInsertRowid);
+    audit(ctx.user, 'patient.create', 'patient', id, p);
+    return { id, ...p };
+  });
+});
+
+route('GET', '/api/patients/:id', (ctx) => {
+  const p = db.prepare('SELECT * FROM patients WHERE id = ?').get(Number(ctx.params.id));
+  if (!p) throw new HttpError(404, 'Patient not found.');
+  return { ...p, encounters: listEncounters(new URLSearchParams({ patient: String(p.id) })) };
+});
+
+route('PUT', '/api/patients/:id', (ctx) => {
+  const id = Number(ctx.params.id);
+  const before = db.prepare('SELECT * FROM patients WHERE id = ?').get(id);
+  if (!before) throw new HttpError(404, 'Patient not found.');
+  const p = cleanPatient(ctx.body);
+  return tx(() => {
+    db.prepare('UPDATE patients SET full_name=?,dob=?,sex=?,phone=?,address=?,allergies=?,conditions=?,insurer=?,insurance_no=? WHERE id=?')
+      .run(p.full_name, p.dob, p.sex, p.phone, p.address, p.allergies, p.conditions, p.insurer, p.insurance_no, id);
+    const changed = {};
+    for (const k of Object.keys(p)) if (p[k] !== before[k]) changed[k] = { from: before[k], to: p[k] };
+    audit(ctx.user, 'patient.update', 'patient', id, changed);
+    return { id, ...p };
+  });
+});
+
+// --- consultation records
+route('GET', '/api/encounters', (ctx) => listEncounters(ctx.query));
+route('POST', '/api/encounters', (ctx) => createEncounter(ctx.user, ctx.body));
+
+route('GET', '/api/encounters/:id', (ctx) => {
+  const id = Number(ctx.params.id);
+  const e = db.prepare('SELECT * FROM encounters WHERE id = ?').get(id);
+  if (!e) throw new HttpError(404, 'Record not found.');
+  return {
+    id: e.id,
+    content: JSON.parse(e.content),
+    content_hash: e.content_hash,
+    intact: sha(e.content) === e.content_hash,
+    addenda: db.prepare('SELECT id, author, created_at, text FROM addenda WHERE encounter_id = ? ORDER BY id').all(id),
+    claim: db.prepare('SELECT status, amount_paid, note, updated_at FROM claims WHERE encounter_id = ?').get(id),
+    audit: db.prepare("SELECT at, username, action, detail FROM audit_log WHERE entity = 'encounter' AND entity_id = ? ORDER BY id").all(id),
+  };
+});
+
+route('POST', '/api/encounters/:id/addenda', (ctx) => {
+  const id = Number(ctx.params.id);
+  if (!db.prepare('SELECT id FROM encounters WHERE id = ?').get(id)) throw new HttpError(404, 'Record not found.');
+  const text = str(ctx.body.text, 4000);
+  if (!text) throw bad('Write the addendum first.');
+  return tx(() => {
+    const author = `${ctx.user.full_name}${ctx.user.licence_no ? ' (' + ctx.user.licence_no + ')' : ''}`;
+    const info = db.prepare('INSERT INTO addenda (encounter_id,user_id,author,created_at,text) VALUES (?,?,?,?,?)').run(id, ctx.user.id, author, now(), text);
+    audit(ctx.user, 'addendum.create', 'encounter', id, { addendum_id: Number(info.lastInsertRowid), text_hash: sha(text) });
+    return { ok: true };
+  });
+});
+
+route('PUT', '/api/encounters/:id/claim', (ctx) => {
+  const id = Number(ctx.params.id);
+  const before = db.prepare('SELECT * FROM claims WHERE encounter_id = ?').get(id);
+  if (!before) throw new HttpError(404, 'Record not found.');
+  const status = str(ctx.body.status, 30);
+  if (!CLAIM_STATUSES.includes(status)) throw bad('Unknown claim status.');
+  const paid = ctx.body.amount_paid === undefined ? before.amount_paid : num(ctx.body.amount_paid);
+  const note = ctx.body.note === undefined ? before.note : str(ctx.body.note, 500);
+  return tx(() => {
+    db.prepare('UPDATE claims SET status=?, amount_paid=?, note=?, updated_at=?, updated_by=? WHERE encounter_id=?')
+      .run(status, paid, note, now(), ctx.user.id, id);
+    audit(ctx.user, 'claim.update', 'encounter', id, { status, amount_paid: paid, note, previous_status: before.status });
+    return { ok: true };
+  });
+});
+
+route('GET', '/api/stats', () => {
+  const d = new Date();
+  const monthStart = new Date(d.getFullYear(), d.getMonth(), 1).toISOString();
+  const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).toISOString();
+  return {
+    today: db.prepare('SELECT COUNT(*) AS c FROM encounters WHERE encounter_at >= ?').get(dayStart).c,
+    month: db.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(total),0) AS value FROM encounters WHERE encounter_at >= ?').get(monthStart),
+    all: db.prepare('SELECT COUNT(*) AS c FROM encounters').get().c,
+    byType: db.prepare('SELECT type, COUNT(*) AS c FROM encounters WHERE encounter_at >= ? GROUP BY type ORDER BY c DESC').all(monthStart),
+    outstanding: db.prepare(
+      `SELECT COUNT(*) AS c, COALESCE(SUM(e.total - c.amount_paid),0) AS value FROM encounters e JOIN claims c ON c.encounter_id = e.id
+       WHERE e.payer = 'Insurance' AND c.status IN ('Not submitted','Submitted','Part paid')`
+    ).get(),
+    referrals: db.prepare(`SELECT COUNT(*) AS c FROM encounters WHERE encounter_at >= ? AND content LIKE '%"referred":true%'`).get(monthStart).c,
+  };
+});
+
+route('GET', '/api/export/claims.csv', (ctx) => {
+  const rows = listEncounters(ctx.query, 100000);
+  const head = ['Reference', 'Date', 'Patient', 'Insurer', 'Insurance / member no.', 'Type', 'Complaint / problem', 'Assessment',
+    'Medicines supplied', 'Consultation fee', 'Medicines cost', 'Total', 'Payer', 'Claim status', 'Amount paid', 'Recorded by', 'Licence no.'];
+  const lines = [head.map(csvCell).join(',')];
+  for (const r of rows) {
+    lines.push([r.ref, r.encounter_at, r.patient_name, r.insurer, r.insurance_no, r.type, r.summary, r.assessment, r.medicines,
+      r.fee_consult, r.fee_medicines, r.total, r.payer, r.claim_status, r.amount_paid, r.pharmacist, r.licence_no].map(csvCell).join(','));
+  }
+  audit(ctx.user, 'export.claims', '', null, { rows: rows.length, filters: ctx.query.toString() });
+  ctx.res.writeHead(200, {
+    'Content-Type': 'text/csv; charset=utf-8',
+    'Content-Disposition': `attachment; filename="claims-${now().slice(0, 10)}.csv"`,
+  });
+  ctx.res.end('﻿' + lines.join('\r\n'));
+});
+
+// --- administration
+route('GET', '/api/verify', () => verifyIntegrity());
+
+route('PUT', '/api/settings', (ctx) => {
+  if (ctx.body.pharmacy_name !== undefined && !str(ctx.body.pharmacy_name)) throw bad('Pharmacy name is required.');
+  tx(() => {
+    saveSettings(ctx.body);
+    audit(ctx.user, 'settings.update', '', null, getSettings());
+  });
+  return getSettings();
+}, { admin: true });
+
+route('GET', '/api/users', () => db.prepare('SELECT * FROM users ORDER BY full_name').all().map(publicUser), { admin: true });
+
+route('POST', '/api/users', (ctx) => {
+  const b = ctx.body;
+  const username = str(b.username, 60);
+  const fullName = str(b.full_name, 200);
+  const role = ROLES.includes(b.role) ? b.role : 'pharmacist';
+  if (!username || !fullName) throw bad('Name and username are required.');
+  checkPassword(b.password);
+  if (db.prepare('SELECT id FROM users WHERE username = ?').get(username)) throw bad('That username is already taken.');
+  return tx(() => {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const info = db.prepare('INSERT INTO users (username,full_name,role,licence_no,pass_hash,salt,created_at) VALUES (?,?,?,?,?,?,?)')
+      .run(username, fullName, role, str(b.licence_no, 100), hashPassword(b.password, salt), salt, now());
+    const id = Number(info.lastInsertRowid);
+    audit(ctx.user, 'user.create', 'user', id, { username, full_name: fullName, role });
+    return { id };
+  });
+}, { admin: true });
+
+route('PUT', '/api/users/:id', (ctx) => {
+  const id = Number(ctx.params.id);
+  const u = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  if (!u) throw new HttpError(404, 'User not found.');
+  const b = ctx.body;
+  return tx(() => {
+    const change = {};
+    if (b.active !== undefined) {
+      if (id === ctx.user.id && !b.active) throw bad('You cannot deactivate your own account.');
+      db.prepare('UPDATE users SET active = ? WHERE id = ?').run(b.active ? 1 : 0, id);
+      if (!b.active) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+      change.active = !!b.active;
+    }
+    if (b.password !== undefined) {
+      checkPassword(b.password);
+      const salt = crypto.randomBytes(16).toString('hex');
+      db.prepare('UPDATE users SET pass_hash = ?, salt = ? WHERE id = ?').run(hashPassword(b.password, salt), salt, id);
+      db.prepare('DELETE FROM sessions WHERE user_id = ? AND ? <> ?').run(id, id, ctx.user.id);
+      change.password_reset = true;
+    }
+    audit(ctx.user, 'user.update', 'user', id, { username: u.username, ...change });
+    return { ok: true };
+  });
+}, { admin: true });
+
+route('POST', '/api/me/password', (ctx) => {
+  const u = db.prepare('SELECT * FROM users WHERE id = ?').get(ctx.user.id);
+  if (hashPassword(String(ctx.body.current || ''), u.salt) !== u.pass_hash) throw bad('Current password is wrong.');
+  checkPassword(ctx.body.password);
+  const salt = crypto.randomBytes(16).toString('hex');
+  tx(() => {
+    db.prepare('UPDATE users SET pass_hash = ?, salt = ? WHERE id = ?').run(hashPassword(ctx.body.password, salt), salt, u.id);
+    audit(ctx.user, 'user.password_change', 'user', u.id, {});
+  });
+  return { ok: true };
+});
+
+route('GET', '/api/backup', (ctx) => {
+  const file = path.join(DATA_DIR, `backup-${Date.now()}.db`);
+  db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+  audit(ctx.user, 'backup.download', '', null, {});
+  const buf = fs.readFileSync(file);
+  fs.unlinkSync(file);
+  ctx.res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Disposition': `attachment; filename="pharmacy-backup-${now().slice(0, 10)}.db"`,
+  });
+  ctx.res.end(buf);
+}, { admin: true });
+
+// ---------------------------------------------------------------- server
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+
+function serveStatic(req, res, pathname) {
+  const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
+  const file = path.resolve(PUBLIC_DIR, rel);
+  if (!file.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    return res.end('Not found');
+  }
+  res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+  fs.createReadStream(file).pipe(res);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 1e6) { reject(new HttpError(413, 'Request too large.')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try {
+        const v = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        resolve(v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+      } catch { reject(bad('Invalid request.')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function matchRoute(method, pathname) {
+  for (const r of routes) {
+    if (r.method !== method) continue;
+    const a = r.pattern.split('/');
+    const b = pathname.split('/');
+    if (a.length !== b.length) continue;
+    const params = {};
+    if (a.every((seg, i) => (seg.startsWith(':') ? ((params[seg.slice(1)] = b[i]), /^\d+$/.test(b[i])) : seg === b[i]))) return { r, params };
+  }
+  return null;
+}
+
+const server = http.createServer(async (req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'");
+  const url = new URL(req.url, 'http://localhost');
+  if (!url.pathname.startsWith('/api/')) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
+    return serveStatic(req, res, url.pathname);
+  }
+  try {
+    const m = matchRoute(req.method, url.pathname);
+    if (!m) throw new HttpError(404, 'Not found.');
+    if (req.method !== 'GET' && !(req.headers['content-type'] || '').startsWith('application/json')) throw new HttpError(415, 'Expected JSON.');
+    const user = currentUser(req);
+    if (!m.r.open && !user) throw new HttpError(401, 'Please sign in.');
+    if (m.r.admin && user.role !== 'admin') throw new HttpError(403, 'Only an administrator can do that.');
+    const body = req.method === 'GET' ? {} : await readBody(req);
+    const out = m.r.handler({ req, res, user, body, query: url.searchParams, params: m.params });
+    if (!res.writableEnded && !res.headersSent) {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(out ?? null));
+    }
+  } catch (e) {
+    const status = e.status || 500;
+    if (status === 500) console.error(e);
+    if (!res.headersSent) res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: status === 500 ? 'Something went wrong on the server.' : e.message }));
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`PharmaCare Record is running:  http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+  console.log(`Data is stored in: ${DATA_DIR}`);
+});

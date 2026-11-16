@@ -1,0 +1,575 @@
+'use strict';
+// PharmaCare Record — browser side. Plain JavaScript, no build step.
+
+const S = { user: null, settings: {}, lists: {}, setupNeeded: false };
+const $ = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+async function api(method, url, body) {
+  const res = await fetch(url, {
+    method,
+    headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' },
+    body: method === 'GET' ? undefined : JSON.stringify(body || {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && S.user) { S.user = null; render(); }
+  if (!res.ok) throw new Error(data.error || 'Request failed.');
+  return data;
+}
+
+let toastTimer;
+function toast(msg, isError) {
+  $('#toast').innerHTML = `<div class="${isError ? 'bad' : ''}">${esc(msg)}</div>`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($('#toast').innerHTML = ''), isError ? 6000 : 3000);
+}
+const fail = (e) => toast(e.message || String(e), true);
+
+const fmtDT = (iso) => (iso ? new Date(iso).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }) : '');
+const fmtD = (iso) => (iso ? new Date(iso).toLocaleDateString('en-GB', { dateStyle: 'medium' }) : '');
+const money = (n) => `${S.settings.currency || ''} ${Number(n || 0).toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`.trim();
+const localNow = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
+function age(dob) {
+  if (!dob) return '';
+  const b = new Date(dob), n = new Date();
+  let y = n.getFullYear() - b.getFullYear();
+  if (n < new Date(n.getFullYear(), b.getMonth(), b.getDate())) y -= 1;
+  if (y >= 2) return `${y} yrs`;
+  const m = (n.getFullYear() - b.getFullYear()) * 12 + n.getMonth() - b.getMonth() - (n.getDate() < b.getDate() ? 1 : 0);
+  return `${Math.max(m, 0)} months`;
+}
+
+/** Build one labelled form field. */
+function f(label, name, o = {}) {
+  const attrs = `name="${name}" ${o.required ? 'required' : ''} ${o.placeholder ? `placeholder="${esc(o.placeholder)}"` : ''}`;
+  let input;
+  if (o.options) {
+    input = `<select ${attrs}>${o.options.map((x) => `<option ${x === (o.value ?? '') ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>`;
+  } else if (o.area) {
+    input = `<textarea ${attrs} rows="${o.rows || 2}">${esc(o.value)}</textarea>`;
+  } else {
+    input = `<input ${attrs} type="${o.type || 'text'}" value="${esc(o.value)}" ${o.type === 'number' ? 'step="0.01" min="0"' : ''} ${o.max ? `max="${o.max}"` : ''} ${o.auto ? `autocomplete="${o.auto}"` : ''}>`;
+  }
+  return `<label class="f ${o.wide ? 'wide' : ''}"><span>${esc(label)}${o.required ? ' *' : ''}</span>${input}${o.hint ? `<small>${esc(o.hint)}</small>` : ''}</label>`;
+}
+const check = (label, name, checked) => `<label class="check"><input type="checkbox" name="${name}" ${checked ? 'checked' : ''}><span>${esc(label)}</span></label>`;
+
+function readForm(form) {
+  const out = {};
+  for (const el of $$('[name]', form)) out[el.name] = el.type === 'checkbox' ? el.checked : el.value;
+  return out;
+}
+
+function claimBadge(r) {
+  if (r.payer !== 'Insurance') return `<span class="badge">${esc(r.payer)}</span>`;
+  const cls = { Paid: 'ok', Rejected: 'bad', Submitted: 'warn', 'Part paid': 'warn' }[r.claim_status] || '';
+  return `<span class="badge ${cls}">${esc(r.claim_status)}</span>`;
+}
+
+function recordsTable(rows, { showPatient = true } = {}) {
+  if (!rows.length) return '<p class="muted">No records yet.</p>';
+  return `<div class="table-wrap"><table>
+    <thead><tr><th>Date</th><th>Ref</th>${showPatient ? '<th>Patient</th>' : ''}<th>Type</th><th>Complaint / problem</th><th class="num">Total</th><th>Payment</th></tr></thead>
+    <tbody>${rows.map((r) => `<tr class="click" data-go="#/record/${r.id}">
+      <td>${fmtDT(r.encounter_at)}</td><td>${esc(r.ref)}</td>${showPatient ? `<td>${esc(r.patient_name)}</td>` : ''}
+      <td>${esc(r.type)}</td><td>${esc((r.summary || '').slice(0, 90))}</td><td class="num">${money(r.total)}</td><td>${claimBadge(r)}</td></tr>`).join('')}
+    </tbody></table></div>`;
+}
+
+// ------------------------------------------------------------------ shell
+
+const NAV = [['#/', 'Dashboard'], ['#/new', '+ New record'], ['#/records', 'Records'], ['#/patients', 'Patients'], ['#/claims', 'Claims'], ['#/settings', 'Settings']];
+
+async function render() {
+  const app = $('#app');
+  if (S.setupNeeded) return setupView(app);
+  if (!S.user) return loginView(app);
+  const hash = location.hash || '#/';
+  const [pathPart, queryPart] = hash.slice(1).split('?');
+  const seg = pathPart.split('/').filter(Boolean);
+  const active = '#/' + (seg[0] === 'record' ? 'records' : seg[0] === 'patient' ? 'patients' : seg[0] || '');
+  app.innerHTML = `
+    <header class="top"><div class="top-in">
+      <div class="brand">${esc(S.settings.pharmacy_name || 'PharmaCare Record')}<small>Consultation &amp; intervention records</small></div>
+      <div class="who">${esc(S.user.full_name)}<br><button id="logout">Sign out</button></div>
+    </div></header>
+    <nav><div class="nav-in">${NAV.map(([h, t]) => `<a href="${h}" class="${h === active ? 'on' : ''} ${h === '#/new' ? 'cta' : ''}">${t}</a>`).join('')}</div></nav>
+    <main id="view"><p class="loading">Loading…</p></main>`;
+  $('#logout').onclick = async () => { await api('POST', '/api/logout'); S.user = null; location.hash = '#/'; render(); };
+  const view = $('#view');
+  const q = new URLSearchParams(queryPart || '');
+  try {
+    if (!seg.length) await dashboardView(view);
+    else if (seg[0] === 'new') await newRecordView(view, q);
+    else if (seg[0] === 'records') await recordsView(view);
+    else if (seg[0] === 'record') await recordView(view, seg[1]);
+    else if (seg[0] === 'patients') await patientsView(view);
+    else if (seg[0] === 'patient') await patientView(view, seg[1]);
+    else if (seg[0] === 'claims') await claimsView(view);
+    else if (seg[0] === 'settings') await settingsView(view);
+    else view.innerHTML = '<p>Page not found.</p>';
+  } catch (e) {
+    view.innerHTML = `<div class="note bad">${esc(e.message)}</div>`;
+  }
+}
+
+document.addEventListener('click', (e) => {
+  const row = e.target.closest('[data-go]');
+  if (row && !e.target.closest('a,button,select,input')) location.hash = row.dataset.go;
+});
+window.addEventListener('hashchange', render);
+
+async function boot() {
+  Object.assign(S, await api('GET', '/api/state'));
+  render();
+}
+
+// ------------------------------------------------------------------ sign in / first run
+
+function loginView(app) {
+  app.innerHTML = `<div class="auth"><h1>${esc(S.settings.pharmacy_name || 'PharmaCare Record')}</h1>
+    <form class="card" id="login"><h2>Sign in</h2><div class="grid">
+      ${f('Username', 'username', { required: true, auto: 'username' })}
+      ${f('Password', 'password', { type: 'password', required: true, auto: 'current-password' })}
+      <button class="primary big">Sign in</button></div></form></div>`;
+  $('#login').onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('POST', '/api/login', readForm(e.target)); await boot(); } catch (err) { fail(err); }
+  };
+}
+
+function setupView(app) {
+  app.innerHTML = `<div class="auth"><h1>PharmaCare Record</h1>
+    <form class="card" id="setup"><h2>First-time setup</h2>
+      <p class="small muted">This creates the pharmacy profile and the administrator account (usually the superintendent pharmacist).</p>
+      <div class="grid">
+        ${f('Pharmacy name', 'pharmacy_name', { required: true })}
+        ${f('Pharmacy address', 'pharmacy_address')}
+        ${f('Pharmacy phone', 'pharmacy_phone')}
+        ${f('Pharmacy licence / registration no.', 'pharmacy_licence')}
+        ${f('Currency', 'currency', { value: 'GHS', hint: 'Shown next to all amounts, e.g. GHS, NGN, KES, USD' })}
+        ${f('Your full name', 'full_name', { required: true })}
+        ${f('Your professional registration no.', 'licence_no')}
+        ${f('Username', 'username', { required: true, auto: 'username' })}
+        ${f('Password', 'password', { type: 'password', required: true, hint: 'At least 8 characters', auto: 'new-password' })}
+        <button class="primary big">Create and continue</button>
+      </div></form></div>`;
+  $('#setup').onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('POST', '/api/setup', readForm(e.target)); await boot(); } catch (err) { fail(err); }
+  };
+}
+
+// ------------------------------------------------------------------ dashboard
+
+async function dashboardView(view) {
+  const [st, recent] = await Promise.all([api('GET', '/api/stats'), api('GET', '/api/encounters')]);
+  view.innerHTML = `
+    <div class="row spread" style="margin-bottom:1rem"><h1 style="margin:0">Dashboard</h1><a class="btn primary big" href="#/new">+ New consultation record</a></div>
+    <div class="stats">
+      <div class="stat"><b>${st.today}</b><span>Recorded today</span></div>
+      <div class="stat"><b>${st.month.c}</b><span>This month</span></div>
+      <div class="stat"><b>${money(st.month.value)}</b><span>Value of services this month</span></div>
+      <div class="stat"><b>${money(st.outstanding.value)}</b><span>Insurance claims outstanding (${st.outstanding.c})</span></div>
+      <div class="stat"><b>${st.referrals}</b><span>Referrals this month</span></div>
+    </div>
+    ${st.byType.length ? `<div class="card"><h2>This month by type</h2><div class="row">${st.byType.map((t) => `<span class="badge">${esc(t.type)}: ${t.c}</span>`).join('')}</div></div>` : ''}
+    <div class="card"><h2>Recent records</h2>${recordsTable(recent.slice(0, 15))}</div>`;
+}
+
+// ------------------------------------------------------------------ patients
+
+function patientFields(p = {}) {
+  return `<div class="grid">
+    ${f('Full name', 'full_name', { value: p.full_name, required: true })}
+    ${f('Date of birth', 'dob', { type: 'date', value: p.dob, max: new Date().toISOString().slice(0, 10) })}
+    ${f('Sex', 'sex', { options: ['', 'Female', 'Male'], value: p.sex })}
+    ${f('Phone', 'phone', { value: p.phone })}
+    ${f('Address / area', 'address', { value: p.address })}
+    ${f('Known allergies', 'allergies', { value: p.allergies, placeholder: 'e.g. Penicillin — or "None known"' })}
+    ${f('Long-term conditions', 'conditions', { value: p.conditions, placeholder: 'e.g. Hypertension, diabetes' })}
+    ${f('Insurer / scheme', 'insurer', { value: p.insurer })}
+    ${f('Insurance / member no.', 'insurance_no', { value: p.insurance_no })}
+  </div>`;
+}
+const patientLine = (p) => [p.sex, age(p.dob), p.phone].filter(Boolean).join(' · ');
+
+async function patientsView(view) {
+  view.innerHTML = `<h1>Patients</h1>
+    <div class="card"><div class="row"><input id="pq" placeholder="Search by name, phone or insurance number" style="flex:1;min-width:200px">
+      <button id="add">+ New patient</button></div>
+      <form id="pform" hidden style="margin-top:1rem">${patientFields()}<div class="row" style="margin-top:.8rem"><button class="primary">Save patient</button></div></form></div>
+    <div class="card" id="plist"></div>`;
+  const load = async () => {
+    const rows = await api('GET', '/api/patients?q=' + encodeURIComponent($('#pq').value));
+    $('#plist').innerHTML = rows.length ? `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Details</th><th>Allergies</th><th>Insurance</th><th class="num">Records</th></tr></thead><tbody>
+      ${rows.map((p) => `<tr class="click" data-go="#/patient/${p.id}"><td><b>${esc(p.full_name)}</b></td><td>${esc(patientLine(p))}</td><td>${esc(p.allergies)}</td>
+        <td>${esc([p.insurer, p.insurance_no].filter(Boolean).join(' · '))}</td><td class="num">${p.visits}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No patients found.</p>';
+  };
+  $('#pq').oninput = load;
+  $('#add').onclick = () => { $('#pform').hidden = !$('#pform').hidden; };
+  $('#pform').onsubmit = async (e) => {
+    e.preventDefault();
+    try { const p = await api('POST', '/api/patients', readForm(e.target)); location.hash = '#/patient/' + p.id; } catch (err) { fail(err); }
+  };
+  await load();
+}
+
+async function patientView(view, id) {
+  const p = await api('GET', '/api/patients/' + id);
+  view.innerHTML = `<div class="row spread" style="margin-bottom:1rem"><h1 style="margin:0">${esc(p.full_name)}</h1>
+      <a class="btn primary" href="#/new?patient=${p.id}">+ New record for this patient</a></div>
+    <form class="card" id="pform"><h2>Patient details</h2>${patientFields(p)}
+      <div class="row" style="margin-top:.8rem"><button>Save changes</button><span class="small muted">Changes here are logged and do not alter records already saved.</span></div></form>
+    <div class="card"><h2>History (${p.encounters.length})</h2>${recordsTable(p.encounters, { showPatient: false })}</div>`;
+  $('#pform').onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('PUT', '/api/patients/' + id, readForm(e.target)); toast('Patient details saved.'); } catch (err) { fail(err); }
+  };
+}
+
+// ------------------------------------------------------------------ new record
+
+async function newRecordView(view, q) {
+  let patient = null;
+  const L = S.lists;
+  view.innerHTML = `<h1>New consultation / intervention record</h1>
+    <div class="card"><h2>1. Patient</h2>
+      <div id="picked"></div>
+      <div id="finder">
+        <div class="row"><input id="pq" placeholder="Search by name, phone or insurance number" style="flex:1;min-width:200px"><button type="button" id="addp">+ New patient</button></div>
+        <div class="results" id="presults"></div>
+        <form id="pform" hidden style="margin-top:1rem">${patientFields()}<div class="row" style="margin-top:.8rem"><button class="primary">Save and use this patient</button></div></form>
+      </div>
+    </div>
+    <form id="rec">
+      <div class="card"><h2>2. Consultation</h2><div class="grid">
+        ${f('Type', 'type', { options: L.types })}
+        ${f('Date and time of consultation', 'encounter_at', { type: 'datetime-local', value: localNow(), max: localNow(), hint: 'Change only if recording after the event' })}
+        ${f('Information given by', 'informant', { options: ['Patient in person', 'Parent / caregiver', 'Representative', 'By phone'] })}
+        ${f('Time spent (minutes)', 'minutes', { type: 'number' })}
+        ${f('Presenting complaint / reason for visit', 'complaint', { area: true, wide: true, placeholder: "In the patient's own words where possible" })}
+        ${f('Duration of symptoms', 'duration', { placeholder: 'e.g. 3 days' })}
+        ${f('Pregnancy / breastfeeding', 'pregnancy', { options: ['Not applicable', 'Asked — neither', 'Pregnant', 'Breastfeeding', 'Not asked'] })}
+        ${f('History and associated symptoms', 'history', { area: true, wide: true, placeholder: 'Other symptoms, what has been tried already, relevant medical history' })}
+        ${f('Current medicines', 'current_meds', { area: true, placeholder: 'Prescribed, over-the-counter and herbal' })}
+        ${f('Allergies confirmed at this visit', 'allergy_check', { area: true, placeholder: 'e.g. Asked — none known' })}
+        ${f('Danger signs / red flags found', 'red_flags', { area: true, wide: true, placeholder: 'e.g. None. Or: neck stiffness, blood in stool, breathlessness…' })}
+      </div>
+      ${check('I asked about danger signs (red flags) for this condition', 'red_flags_screened')}
+      <details><summary>Measurements (blood pressure, glucose, temperature…)</summary><div class="grid">
+        ${f('Blood pressure (mmHg)', 'bp', { placeholder: '120/80' })}${f('Pulse (bpm)', 'pulse')}${f('Temperature (°C)', 'temp')}
+        ${f('Blood glucose', 'glucose', { placeholder: 'e.g. 6.2 mmol/L fasting' })}${f('Weight (kg)', 'weight')}
+      </div></details>
+      <details id="rxbox"><summary>Prescription problem (use when you intervened on a prescription)</summary><div class="grid">
+        ${f('Prescriber', 'rx_prescriber')}${f('Facility', 'rx_facility')}
+        ${f('Type of problem', 'rx_problem_type', { options: ['', 'Wrong dose / frequency', 'Drug interaction', 'Allergy / contraindication', 'Duplicate therapy', 'Wrong drug / formulation', 'Incomplete or illegible prescription', 'Suspected forgery / misuse', 'Out of stock — substitution', 'Adverse drug reaction', 'Other'] })}
+        ${f('Problem identified', 'rx_problem', { area: true, wide: true })}
+        ${f('Action taken', 'rx_action', { area: true, wide: true })}
+        ${f("Prescriber's response", 'rx_response', { area: true, wide: true, placeholder: 'Who you spoke to, when, and what was agreed' })}
+      </div>${check('Prescriber was contacted', 'rx_prescriber_contacted')}</details>
+      </div>
+
+      <div class="card"><h2>3. Assessment and action</h2><div class="grid">
+        ${f('Pharmacist assessment / impression', 'assessment', { area: true, wide: true })}
+      </div>
+      <h3>Medicines supplied</h3>
+      <div class="table-wrap"><table class="meds"><thead><tr><th>Medicine</th><th>Strength / form</th><th>Directions</th><th>Qty</th><th></th></tr></thead><tbody id="meds"></tbody></table></div>
+      <button type="button" id="addmed" class="link">+ Add medicine</button>
+      <div class="grid" style="margin-top:1rem">
+        ${f('Advice and counselling given', 'advice', { area: true, wide: true, placeholder: 'How to take, side effects explained, non-drug advice, when to come back or seek care' })}
+        ${f('Follow-up plan', 'follow_up', { placeholder: 'e.g. Return in 3 days if no better' })}
+        ${f('Outcome', 'outcome', { options: ['', 'Treated at pharmacy', 'Advice only — no medicine supplied', 'Referred', 'Prescription clarified and dispensed', 'Prescription not dispensed', 'Patient declined advice', 'Other'] })}
+      </div>
+      ${check('Patient was referred to another provider', 'referred')}
+      <div class="grid" id="refbox" hidden>
+        ${f('Referred to', 'referral_to', { placeholder: 'Facility or type of provider' })}
+        ${f('Reason and urgency', 'referral_reason', { placeholder: 'e.g. Suspected malaria in pregnancy — same day' })}
+      </div></div>
+
+      <div class="card"><h2>4. Fees and payment</h2><div class="grid">
+        ${f('Consultation / service fee', 'fee_consult', { type: 'number', value: S.settings.default_fee || '' })}
+        ${f('Cost of medicines supplied', 'fee_medicines', { type: 'number' })}
+        ${f('Who pays', 'payer', { options: L.payers })}
+        ${f('Insurer / scheme', 'insurer')}
+        ${f('Insurance / member no.', 'insurance_no')}
+      </div><p><b>Total: <span id="total">${money(0)}</span></b></p></div>
+
+      <div class="card">
+        ${check('The patient (or caregiver) agreed to this consultation and to a record being kept', 'consent')}
+        <p class="note warn">Once saved, this record is locked. It cannot be edited or deleted — corrections are added later as dated addenda. It will be saved under your name: <b>${esc(S.user.full_name)}</b>${S.user.licence_no ? ` (${esc(S.user.licence_no)})` : ''}.</p>
+        <button class="primary big" id="save">Save and lock record</button>
+      </div>
+    </form>`;
+
+  const rec = $('#rec');
+  const showPatient = () => {
+    $('#finder').hidden = !!patient;
+    $('#picked').innerHTML = patient ? `<div class="picked"><div><b>${esc(patient.full_name)}</b> <span class="muted">${esc(patientLine(patient))}</span><br>
+      <span class="small"><b>Allergies:</b> ${esc(patient.allergies || 'not recorded')} &nbsp; <b>Conditions:</b> ${esc(patient.conditions || 'not recorded')}</span></div>
+      <button type="button" id="change">Change</button></div>` : '';
+    if (patient) {
+      $('#change').onclick = () => { patient = null; showPatient(); };
+      rec.insurer.value = patient.insurer || '';
+      rec.insurance_no.value = patient.insurance_no || '';
+      if (patient.insurance_no) rec.payer.value = 'Insurance';
+    }
+  };
+  const search = async () => {
+    const term = $('#pq').value.trim();
+    if (!term) return ($('#presults').innerHTML = '');
+    const rows = await api('GET', '/api/patients?q=' + encodeURIComponent(term));
+    $('#presults').innerHTML = rows.length
+      ? rows.map((p, i) => `<button type="button" data-i="${i}"><b>${esc(p.full_name)}</b> <span class="muted">${esc(patientLine(p))}</span></button>`).join('')
+      : '<div class="none">No match — use “+ New patient”.</div>';
+    $$('#presults button').forEach((b) => (b.onclick = () => { patient = rows[b.dataset.i]; showPatient(); }));
+  };
+  $('#pq').oninput = search;
+  $('#addp').onclick = () => {
+    const form = $('#pform');
+    form.hidden = !form.hidden;
+    if (!form.hidden && !form.full_name.value) form.full_name.value = $('#pq').value;
+  };
+  $('#pform').onsubmit = async (e) => {
+    e.preventDefault();
+    try { patient = await api('POST', '/api/patients', readForm(e.target)); showPatient(); } catch (err) { fail(err); }
+  };
+  if (q.get('patient')) { try { patient = await api('GET', '/api/patients/' + q.get('patient')); } catch { /* ignore */ } }
+  showPatient();
+
+  const addMed = () => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><input data-m="name" aria-label="Medicine"></td><td><input data-m="strength" aria-label="Strength / form"></td>
+      <td><input data-m="directions" aria-label="Directions"></td><td style="width:5.5rem"><input data-m="qty" aria-label="Quantity"></td>
+      <td><button type="button" class="link" aria-label="Remove">✕</button></td>`;
+    $('button', tr).onclick = () => tr.remove();
+    $('#meds').append(tr);
+  };
+  $('#addmed').onclick = addMed;
+  addMed();
+
+  rec.type.onchange = () => { if (rec.type.value === 'Prescription intervention') $('#rxbox').open = true; };
+  rec.referred.onchange = () => { $('#refbox').hidden = !rec.referred.checked; };
+  const total = () => { $('#total').textContent = money((Number(rec.fee_consult.value) || 0) + (Number(rec.fee_medicines.value) || 0)); };
+  rec.fee_consult.oninput = rec.fee_medicines.oninput = total;
+  total();
+
+  rec.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!patient) { toast('Choose or add the patient first.', true); window.scrollTo(0, 0); return; }
+    const body = readForm(rec);
+    body.patient_id = patient.id;
+    body.encounter_at = body.encounter_at ? new Date(body.encounter_at).toISOString() : '';
+    body.medicines = $$('#meds tr').map((tr) => Object.fromEntries($$('[data-m]', tr).map((i) => [i.dataset.m, i.value])));
+    if (!body.consent && !confirm('Consent is not ticked. Save the record anyway?')) return;
+    $('#save').disabled = true;
+    try {
+      const out = await api('POST', '/api/encounters', body);
+      toast(`Saved as ${out.ref}`);
+      location.hash = '#/record/' + out.id;
+    } catch (err) { fail(err); $('#save').disabled = false; }
+  };
+}
+
+// ------------------------------------------------------------------ records
+
+async function recordsView(view) {
+  view.innerHTML = `<h1>Records</h1>
+    <form class="card" id="filters"><div class="grid">
+      ${f('Search', 'q', { placeholder: 'Patient, reference, medicine, complaint…' })}
+      ${f('From', 'from', { type: 'date' })}${f('To', 'to', { type: 'date' })}
+      ${f('Type', 'type', { options: ['', ...S.lists.types] })}
+    </div></form>
+    <div class="card" id="list"></div>`;
+  const load = async () => {
+    const rows = await api('GET', '/api/encounters?' + new URLSearchParams(readForm($('#filters'))));
+    $('#list').innerHTML = `<p class="small muted">${rows.length} record${rows.length === 1 ? '' : 's'}</p>` + recordsTable(rows);
+  };
+  $('#filters').oninput = load;
+  $('#filters').onsubmit = (e) => e.preventDefault();
+  await load();
+}
+
+const kv = (pairs) => {
+  const rows = pairs.filter(([, v]) => v !== '' && v !== null && v !== undefined && v !== false);
+  return rows.length ? `<dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v === true ? 'Yes' : esc(v)}</dd>`).join('')}</dl>` : '';
+};
+
+async function recordView(view, id) {
+  const r = await api('GET', '/api/encounters/' + id);
+  const c = r.content, d = c.data, p = c.patient, s = S.settings;
+  const lateMin = Math.round((new Date(c.recorded_at) - new Date(c.encounter_at)) / 60000);
+  const rx = kv([['Prescriber', d.rx_prescriber], ['Facility', d.rx_facility], ['Type of problem', d.rx_problem_type], ['Problem identified', d.rx_problem],
+    ['Action taken', d.rx_action], ['Prescriber contacted', d.rx_prescriber_contacted], ["Prescriber's response", d.rx_response]]);
+  const vitals = kv([['Blood pressure', d.bp], ['Pulse', d.pulse], ['Temperature', d.temp], ['Blood glucose', d.glucose], ['Weight', d.weight]]);
+  view.innerHTML = `
+    <div class="row spread no-print" style="margin-bottom:1rem"><a href="#/records">← All records</a>
+      <div class="row"><a class="btn" href="#/patient/${p.id}">Patient history</a><button class="primary" id="print">Print / save as PDF</button></div></div>
+    ${r.intact ? '' : '<div class="note bad"><b>Warning:</b> this record no longer matches the fingerprint taken when it was saved. It may have been altered outside the application.</div>'}
+    <div class="card">
+      <div class="row spread"><div><b style="font-size:1.15rem">${esc(s.pharmacy_name)}</b><br>
+        <span class="small muted">${esc([s.pharmacy_address, s.pharmacy_phone, s.pharmacy_licence && 'Licence ' + s.pharmacy_licence].filter(Boolean).join(' · '))}</span></div>
+        <div style="text-align:right"><b>${esc(c.ref)}</b><br><span class="small muted">Pharmacy consultation record</span></div></div>
+      <h3>Consultation</h3>
+      ${kv([['Type', c.type], ['Date and time', fmtDT(c.encounter_at)], ['Recorded on', fmtDT(c.recorded_at) + (lateMin > 60 ? `  (late entry — written ${lateMin >= 2880 ? Math.round(lateMin / 1440) + ' days' : Math.round(lateMin / 60) + ' hours'} after the consultation)` : '')],
+        ['Information given by', d.informant], ['Time spent', d.minutes ? d.minutes + ' minutes' : ''], ['Consent to consultation and record', d.consent ? 'Yes' : 'Not recorded']])}
+      <h3>Patient</h3>
+      ${kv([['Name', p.full_name], ['Date of birth', p.dob ? `${fmtD(p.dob)} (${age(p.dob)})` : ''], ['Sex', p.sex], ['Phone', p.phone], ['Known allergies', p.allergies], ['Long-term conditions', p.conditions]])}
+      <h3>History</h3>
+      ${kv([['Presenting complaint', d.complaint], ['Duration', d.duration], ['History / associated symptoms', d.history], ['Current medicines', d.current_meds],
+        ['Allergies confirmed', d.allergy_check], ['Pregnancy / breastfeeding', d.pregnancy], ['Danger signs asked about', d.red_flags_screened ? 'Yes' : 'Not recorded'], ['Danger signs found', d.red_flags]])}
+      ${vitals ? '<h3>Measurements</h3>' + vitals : ''}
+      ${rx ? '<h3>Prescription intervention</h3>' + rx : ''}
+      <h3>Assessment and action</h3>
+      ${kv([['Assessment', d.assessment]])}
+      ${d.medicines.length ? `<div class="table-wrap" style="margin:.5rem 0"><table><thead><tr><th>Medicine supplied</th><th>Strength / form</th><th>Directions</th><th>Qty</th></tr></thead><tbody>
+        ${d.medicines.map((m) => `<tr><td>${esc(m.name)}</td><td>${esc(m.strength)}</td><td>${esc(m.directions)}</td><td>${esc(m.qty)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${kv([['Advice and counselling', d.advice], ['Referred', d.referred], ['Referred to', d.referral_to], ['Referral reason / urgency', d.referral_reason], ['Follow-up plan', d.follow_up], ['Outcome', d.outcome]])}
+      <h3>Fees</h3>
+      ${kv([['Consultation / service fee', money(d.fee_consult)], ['Medicines', money(d.fee_medicines)], ['Total', money(c.total)], ['Payer', c.payer], ['Insurer / scheme', d.insurer], ['Insurance / member no.', d.insurance_no]])}
+      <h3>Recorded by</h3>
+      ${kv([['Name', c.recorded_by.full_name], ['Registration no.', c.recorded_by.licence_no], ['Role', c.recorded_by.role === 'staff' ? 'Pharmacy staff' : 'Pharmacist']])}
+      ${r.addenda.length ? `<h3>Addenda</h3>${r.addenda.map((a) => `<div class="note" style="margin-bottom:.5rem"><div class="small muted">${fmtDT(a.created_at)} — ${esc(a.author)}</div><div style="white-space:pre-wrap">${esc(a.text)}</div></div>`).join('')}` : ''}
+      <div class="sign"><div>Pharmacist signature and date</div><div>Patient / caregiver signature and date</div></div>
+      <h3>Record fingerprint (SHA-256)</h3>
+      <div class="hash">${esc(r.content_hash)}</div>
+      <p class="small muted">Locked on ${fmtDT(c.recorded_at)}. Any change to this record after that moment would change this fingerprint.</p>
+    </div>
+
+    <form class="card no-print" id="addendum"><h2>Add an addendum</h2>
+      <p class="small muted">Use this for corrections, follow-up results or anything learned later. The original stays as it was; your note is added below it with your name and the time.</p>
+      <textarea name="text" rows="3" required></textarea><div class="row" style="margin-top:.6rem"><button>Add addendum</button></div></form>
+
+    <form class="card no-print" id="claim"><h2>Payment / claim</h2><div class="grid">
+      ${f('Status', 'status', { options: S.lists.claimStatuses, value: r.claim.status })}
+      ${f('Amount received', 'amount_paid', { type: 'number', value: r.claim.amount_paid })}
+      ${f('Note', 'note', { value: r.claim.note, placeholder: 'Claim batch number, rejection reason…' })}
+    </div><div class="row" style="margin-top:.8rem"><button>Update</button><span class="small muted">Last updated ${fmtDT(r.claim.updated_at)}</span></div></form>
+
+    <details class="no-print"><summary>Audit trail for this record</summary><table><thead><tr><th>When</th><th>Who</th><th>What</th><th>Detail</th></tr></thead><tbody>
+      ${r.audit.map((a) => `<tr><td>${fmtDT(a.at)}</td><td>${esc(a.username)}</td><td>${esc(a.action)}</td><td class="hash">${esc(a.detail)}</td></tr>`).join('')}</tbody></table></details>`;
+  $('#print').onclick = () => window.print();
+  $('#addendum').onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('POST', `/api/encounters/${id}/addenda`, readForm(e.target)); toast('Addendum added.'); recordView(view, id); } catch (err) { fail(err); }
+  };
+  $('#claim').onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('PUT', `/api/encounters/${id}/claim`, readForm(e.target)); toast('Claim updated.'); recordView(view, id); } catch (err) { fail(err); }
+  };
+}
+
+// ------------------------------------------------------------------ claims
+
+async function claimsView(view) {
+  const first = new Date(); first.setDate(1); first.setMinutes(first.getMinutes() - first.getTimezoneOffset());
+  view.innerHTML = `<h1>Claims and payments</h1>
+    <form class="card no-print" id="filters"><div class="grid">
+      ${f('From', 'from', { type: 'date', value: first.toISOString().slice(0, 10) })}${f('To', 'to', { type: 'date' })}
+      ${f('Payer', 'payer', { options: ['', ...S.lists.payers], value: 'Insurance' })}
+      ${f('Claim status', 'claim', { options: ['', ...S.lists.claimStatuses] })}
+      ${f('Search', 'q', { placeholder: 'Patient, insurer, member no.…' })}
+    </div><div class="row" style="margin-top:.8rem"><a class="btn primary" id="csv" href="#">Download for claim submission (CSV / Excel)</a><button type="button" id="print">Print statement</button></div></form>
+    <div class="card" id="list"></div>`;
+  const params = () => new URLSearchParams(readForm($('#filters')));
+  const load = async () => {
+    const rows = await api('GET', '/api/encounters?' + params());
+    $('#csv').href = '/api/export/claims.csv?' + params();
+    const sum = (k) => rows.reduce((t, r) => t + (Number(r[k]) || 0), 0);
+    const fv = readForm($('#filters'));
+    $('#list').innerHTML = `<h2>${esc(S.settings.pharmacy_name)} — statement of services</h2>
+      <p class="small muted">${fv.from ? 'From ' + fmtD(fv.from) : 'All dates'}${fv.to ? ' to ' + fmtD(fv.to) : ''}${fv.payer ? ' · ' + esc(fv.payer) : ''}${fv.claim ? ' · ' + esc(fv.claim) : ''} · ${rows.length} record${rows.length === 1 ? '' : 's'}</p>
+      ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Ref</th><th>Patient</th><th>Member no.</th><th>Service</th><th class="num">Consult</th><th class="num">Medicines</th><th class="num">Total</th><th class="num">Received</th><th>Status</th></tr></thead>
+      <tbody>${rows.map((r) => `<tr><td>${fmtD(r.encounter_at)}</td><td><a href="#/record/${r.id}">${esc(r.ref)}</a></td><td>${esc(r.patient_name)}</td><td>${esc(r.insurance_no)}</td>
+        <td>${esc(r.type)}<br><span class="small muted">${esc((r.summary || '').slice(0, 60))}</span></td>
+        <td class="num">${money(r.fee_consult)}</td><td class="num">${money(r.fee_medicines)}</td><td class="num">${money(r.total)}</td><td class="num">${money(r.amount_paid)}</td>
+        <td><select data-claim="${r.id}" data-total="${r.total}" class="no-print" aria-label="Claim status">${S.lists.claimStatuses.map((x) => `<option ${x === r.claim_status ? 'selected' : ''}>${x}</option>`).join('')}</select></td></tr>`).join('')}</tbody>
+      <tfoot><tr><td colspan="5">Total</td><td class="num">${money(sum('fee_consult'))}</td><td class="num">${money(sum('fee_medicines'))}</td><td class="num">${money(sum('total'))}</td><td class="num">${money(sum('amount_paid'))}</td><td></td></tr>
+      <tr><td colspan="7">Outstanding</td><td class="num" colspan="2">${money(sum('total') - sum('amount_paid'))}</td><td></td></tr></tfoot></table></div>` : '<p class="muted">Nothing matches these filters.</p>'}`;
+    $$('[data-claim]').forEach((sel) => (sel.onchange = async () => {
+      const body = { status: sel.value };
+      if (sel.value === 'Paid') body.amount_paid = Number(sel.dataset.total);
+      if (sel.value === 'Not submitted' || sel.value === 'Submitted' || sel.value === 'Rejected') body.amount_paid = 0;
+      if (sel.value === 'Part paid') {
+        const amt = prompt('Amount received so far:');
+        if (amt === null || isNaN(Number(amt))) return load();
+        body.amount_paid = Number(amt);
+      }
+      try { await api('PUT', `/api/encounters/${sel.dataset.claim}/claim`, body); toast('Claim updated.'); load(); } catch (err) { fail(err); }
+    }));
+  };
+  $('#filters').oninput = load;
+  $('#filters').onsubmit = (e) => e.preventDefault();
+  $('#print').onclick = () => window.print();
+  await load();
+}
+
+// ------------------------------------------------------------------ settings
+
+async function settingsView(view) {
+  const admin = S.user.role === 'admin';
+  const s = S.settings;
+  const users = admin ? await api('GET', '/api/users') : [];
+  const roleName = { admin: 'Administrator', pharmacist: 'Pharmacist', staff: 'Pharmacy staff' };
+  view.innerHTML = `<h1>Settings</h1>
+    <div class="card"><h2>Check that records are intact</h2>
+      <p class="small muted">Every record is fingerprinted when saved, and every action is written to a sealed log where each entry locks the one before it. This check re-computes all of it.</p>
+      <button id="verify">Run integrity check</button><div id="vresult" style="margin-top:.8rem"></div></div>
+    ${admin ? `<form class="card" id="pharm"><h2>Pharmacy details</h2><div class="grid">
+      ${f('Pharmacy name', 'pharmacy_name', { value: s.pharmacy_name, required: true })}${f('Address', 'pharmacy_address', { value: s.pharmacy_address })}
+      ${f('Phone', 'pharmacy_phone', { value: s.pharmacy_phone })}${f('Licence / registration no.', 'pharmacy_licence', { value: s.pharmacy_licence })}
+      ${f('Currency', 'currency', { value: s.currency })}${f('Default consultation fee', 'default_fee', { type: 'number', value: s.default_fee })}
+      </div><div class="row" style="margin-top:.8rem"><button class="primary">Save</button></div></form>
+    <div class="card"><h2>Staff accounts</h2>
+      <p class="small muted">Give each person their own account — never share logins. A record is only good evidence if it shows who actually wrote it.</p>
+      <div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Registration no.</th><th></th></tr></thead><tbody>
+      ${users.map((u) => `<tr><td>${esc(u.full_name)}</td><td>${esc(u.username)}</td><td>${roleName[u.role]}</td><td>${esc(u.licence_no)}</td>
+        <td class="num">${u.active ? '' : '<span class="badge bad">Deactivated</span> '}<button class="link" data-reset="${u.id}">Reset password</button>
+        ${u.id === S.user.id ? '' : ` · <button class="link" data-active="${u.id}" data-to="${u.active ? 0 : 1}">${u.active ? 'Deactivate' : 'Reactivate'}</button>`}</td></tr>`).join('')}</tbody></table></div>
+      <form id="newuser" style="margin-top:1rem"><h3>Add a staff member</h3><div class="grid">
+        ${f('Full name', 'full_name', { required: true })}${f('Username', 'username', { required: true, auto: 'off' })}
+        ${f('Role', 'role', { options: ['pharmacist', 'staff', 'admin'] })}${f('Registration no.', 'licence_no')}
+        ${f('Temporary password', 'password', { type: 'password', required: true, hint: 'At least 8 characters', auto: 'new-password' })}
+      </div><div class="row" style="margin-top:.8rem"><button>Add staff member</button></div></form></div>
+    <div class="card"><h2>Backup</h2><p class="small muted">Downloads a complete copy of the database. Do this regularly and keep copies somewhere other than this computer.</p>
+      <a class="btn" href="/api/backup">Download backup</a></div>` : ''}
+    <form class="card" id="mypw"><h2>Change my password</h2><div class="grid">
+      ${f('Current password', 'current', { type: 'password', required: true, auto: 'current-password' })}
+      ${f('New password', 'password', { type: 'password', required: true, auto: 'new-password' })}
+    </div><div class="row" style="margin-top:.8rem"><button>Change password</button></div></form>`;
+
+  $('#verify').onclick = async () => {
+    try {
+      const v = await api('GET', '/api/verify');
+      $('#vresult').innerHTML = v.ok
+        ? `<div class="note ok"><b>All intact.</b> ${v.records} records, ${v.addenda} addenda and ${v.audit_entries} log entries checked on ${fmtDT(v.checked_at)}.</div>
+           <p class="small" style="margin-bottom:0"><b>Today's seal:</b></p><div class="hash">${esc(v.seal)}</div>
+           <p class="small muted">Tip: write this seal in a bound book or email it to yourself from time to time. It lets you prove later that nothing recorded before that date was changed.</p>`
+        : `<div class="note bad"><b>Problems found (${v.problems.length}):</b><ul>${v.problems.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>`;
+    } catch (err) { fail(err); }
+  };
+  $('#mypw').onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('POST', '/api/me/password', readForm(e.target)); e.target.reset(); toast('Password changed.'); } catch (err) { fail(err); }
+  };
+  if (!admin) return;
+  $('#pharm').onsubmit = async (e) => {
+    e.preventDefault();
+    try { S.settings = await api('PUT', '/api/settings', readForm(e.target)); toast('Saved.'); render(); } catch (err) { fail(err); }
+  };
+  $('#newuser').onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('POST', '/api/users', readForm(e.target)); toast('Staff member added.'); settingsView(view); } catch (err) { fail(err); }
+  };
+  $$('[data-reset]').forEach((b) => (b.onclick = async () => {
+    const pw = prompt('New temporary password (at least 8 characters):');
+    if (!pw) return;
+    try { await api('PUT', '/api/users/' + b.dataset.reset, { password: pw }); toast('Password reset.'); } catch (err) { fail(err); }
+  }));
+  $$('[data-active]').forEach((b) => (b.onclick = async () => {
+    try { await api('PUT', '/api/users/' + b.dataset.active, { active: b.dataset.to === '1' }); settingsView(view); } catch (err) { fail(err); }
+  }));
+}
+
+boot().catch((e) => { $('#app').innerHTML = `<p class="loading">Could not start: ${esc(e.message)}</p>`; });
