@@ -67,6 +67,8 @@ function claimBadge(r) {
   return `<span class="badge ${cls}">${esc(r.claim_status)}</span>`;
 }
 
+const SMS_STATUS = { queued: 'Waiting to send', sent: 'Sent', test: 'Test mode: recorded, not actually sent', failed: 'Not sent: failed' };
+
 function recordsTable(rows, { showPatient = true } = {}) {
   if (!rows.length) return '<p class="muted">No records yet.</p>';
   return `<div class="table-wrap"><table>
@@ -300,6 +302,13 @@ async function newRecordView(view, q) {
         ${f('Insurance / member no.', 'insurance_no')}
       </div><p><b>Total: <span id="total">${money(0)}</span></b></p></div>
 
+      <div class="card"><h2>5. SMS confirmation</h2>
+        ${check('Send the patient a text message confirming this visit (patient agreed)', 'sms_consent')}
+        <div id="smsbox" hidden><div class="grid">${f('Phone number for the SMS', 'sms_to', { hint: 'Change it if the patient prefers another number, e.g. a caregiver’s.' })}</div>
+          <p class="small muted">The message gives only the pharmacy’s name, the date and time and the record reference. It never mentions the illness or medicines.
+          ${(S.settings.sms_provider || 'test') === 'test' ? '<b>Test mode:</b> the message is recorded but not actually sent until an SMS company is set up.' : ''}</p></div>
+      </div>
+
       <div class="card">
         ${check('The patient (or caregiver) agreed to this consultation and to a record being kept', 'consent')}
         <p class="note warn">Once saved, this record is locked. It cannot be edited or deleted — corrections are added later as dated addenda. It will be saved under your name: <b>${esc(S.user.full_name)}</b>${S.user.licence_no ? ` (${esc(S.user.licence_no)})` : ''}.</p>
@@ -315,6 +324,9 @@ async function newRecordView(view, q) {
       <button type="button" id="change">Change</button></div>` : '';
     if (patient) {
       $('#change').onclick = () => { patient = null; showPatient(); };
+      rec.sms_to.value = patient.phone || '';
+      rec.sms_consent.checked = !!patient.phone;
+      $('#smsbox').hidden = !rec.sms_consent.checked;
       rec.insurer.value = patient.insurer || '';
       rec.insurance_no.value = patient.insurance_no || '';
       if (patient.insurance_no) rec.payer.value = 'Insurance';
@@ -355,6 +367,7 @@ async function newRecordView(view, q) {
 
   rec.type.onchange = () => { if (rec.type.value === 'Prescription intervention') $('#rxbox').open = true; };
   rec.referred.onchange = () => { $('#refbox').hidden = !rec.referred.checked; };
+  rec.sms_consent.onchange = () => { $('#smsbox').hidden = !rec.sms_consent.checked; };
   const total = () => { $('#total').textContent = money((Number(rec.fee_consult.value) || 0) + (Number(rec.fee_medicines.value) || 0)); };
   rec.fee_consult.oninput = rec.fee_medicines.oninput = total;
   total();
@@ -496,6 +509,10 @@ async function recordView(view, id) {
       ${kv([['Advice and counselling', d.advice], ['Referred', d.referred], ['Referred to', d.referral_to], ['Referral reason / urgency', d.referral_reason], ['Follow-up plan', d.follow_up], ['Outcome', d.outcome]])}
       <h3>Fees</h3>
       ${kv([['Consultation / service fee', money(d.fee_consult)], ['Medicines', money(d.fee_medicines)], ['Total', money(c.total)], ['Payer', c.payer], ['Insurer / scheme', d.insurer], ['Insurance / member no.', d.insurance_no]])}
+      ${d.sms ? `<h3>SMS confirmation</h3>${!d.sms.consent ? kv([['SMS', 'Patient did not agree to an SMS']]) : r.sms.map((m) => `
+        ${kv([['Sent to', '+' + m.to_phone], ['Status', SMS_STATUS[m.status] + (m.status === 'failed' && m.error ? ` (${m.error})` : '')],
+          ['Time', fmtDT(m.sent_at || m.created_at)], ['Message reference', m.provider_ref], ['Message', m.body]])}
+        ${m.status === 'failed' ? `<p class="no-print"><button type="button" data-retry="${m.id}">Try sending again</button></p>` : ''}`).join('')}` : ''}
       <h3>Recorded by</h3>
       ${kv([['Name', c.recorded_by.full_name], ['Registration no.', c.recorded_by.licence_no], ['Role', c.recorded_by.role === 'staff' ? 'Pharmacy staff' : 'Pharmacist']])}
       ${r.addenda.length ? `<h3>Addenda</h3>${r.addenda.map((a) => `<div class="note" style="margin-bottom:.5rem"><div class="small muted">${fmtDT(a.created_at)} — ${esc(a.author)}</div><div style="white-space:pre-wrap">${esc(a.text)}</div></div>`).join('')}` : ''}
@@ -518,6 +535,9 @@ async function recordView(view, id) {
     <details class="no-print"><summary>Audit trail for this record</summary><table><thead><tr><th>When</th><th>Who</th><th>What</th><th>Detail</th></tr></thead><tbody>
       ${r.audit.map((a) => `<tr><td>${fmtDT(a.at)}</td><td>${esc(a.username)}</td><td>${esc(a.action)}</td><td class="hash">${esc(a.detail)}</td></tr>`).join('')}</tbody></table></details>`;
   $('#print').onclick = () => window.print();
+  $$('[data-retry]').forEach((b) => (b.onclick = async () => {
+    try { await api('POST', `/api/sms/${b.dataset.retry}/retry`); toast('Trying again.'); setTimeout(() => recordView(view, id), 800); } catch (err) { fail(err); }
+  }));
   $('#addendum').onsubmit = async (e) => {
     e.preventDefault();
     try { await api('POST', `/api/encounters/${id}/addenda`, readForm(e.target)); toast('Addendum added.'); recordView(view, id); } catch (err) { fail(err); }
@@ -581,6 +601,7 @@ async function settingsView(view) {
   const users = admin ? await api('GET', '/api/users') : [];
   const templates = await api('GET', '/api/templates');
   const canReview = S.user.role !== 'staff' && !!S.user.licence_no;
+  const smsLog = await api('GET', '/api/sms');
   const roleName = { admin: 'Administrator', pharmacist: 'Pharmacist', staff: 'Pharmacy staff' };
   view.innerHTML = `<h1>Settings</h1>
     <div class="card"><h2>Check that records are intact</h2>
@@ -594,9 +615,18 @@ async function settingsView(view) {
         : '<span class="badge warn">Draft: needs review</span>'}</td>
         <td class="num"><button class="link" data-tview="${i}">${t.review || !canReview ? 'View' : 'Review'}</button></td></tr>`).join('')}
       </tbody></table></div><div id="tdetail"></div></div>
+    <div class="card"><h2>Text messages (SMS)</h2>
+      <p><b>Mode:</b> ${(S.settings.sms_provider || 'test') === 'test'
+        ? 'Test mode. Messages are written and recorded, but none leave the pharmacy. Real sending needs an account with an SMS company.'
+        : esc(S.settings.sms_provider)}</p>
+      ${smsLog.length ? `<div class="table-wrap"><table><thead><tr><th>Created</th><th>Record</th><th>To</th><th>Status</th></tr></thead><tbody>
+        ${smsLog.map((m) => `<tr><td>${fmtDT(m.created_at)}</td><td><a href="#/record/${m.encounter_id}">${esc(m.ref)}</a></td><td>+${esc(m.to_phone)}</td>
+          <td>${m.status === 'failed' ? `<span class="badge bad">Failed</span> <span class="small muted">${esc(m.error)}</span>` : m.status === 'sent' ? '<span class="badge ok">Sent</span>' : m.status === 'test' ? '<span class="badge">Test mode</span>' : '<span class="badge warn">Waiting</span>'}</td></tr>`).join('')}
+        </tbody></table></div>` : '<p class="small muted">No messages yet.</p>'}</div>
     ${admin ? `<form class="card" id="pharm"><h2>Pharmacy details</h2><div class="grid">
       ${f('Pharmacy name', 'pharmacy_name', { value: s.pharmacy_name, required: true })}${f('Address', 'pharmacy_address', { value: s.pharmacy_address })}
-      ${f('Phone', 'pharmacy_phone', { value: s.pharmacy_phone })}${f('Licence / registration no.', 'pharmacy_licence', { value: s.pharmacy_licence })}
+      ${f('Phone', 'pharmacy_phone', { value: s.pharmacy_phone, hint: 'Shown in patient SMS messages' })}${f('Licence / registration no.', 'pharmacy_licence', { value: s.pharmacy_licence })}
+      ${f('Country calling code for SMS', 'sms_country_code', { value: s.sms_country_code || '233', hint: 'e.g. 233 for Ghana. Turns 024… into +23324…' })}
       ${f('Currency', 'currency', { value: s.currency })}${f('Default consultation fee', 'default_fee', { type: 'number', value: s.default_fee })}
       </div><div class="row" style="margin-top:.8rem"><button class="primary">Save</button></div></form>
     <div class="card"><h2>Staff accounts</h2>

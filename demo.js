@@ -97,7 +97,7 @@ async function seed() {
       }
       const patient = PATIENTS[p];
       const out = await call('POST', '/api/encounters', {
-        consent: true, ...fields, patient_id: ids[p], encounter_at: when,
+        consent: true, sms_consent: !!patient.phone, sms_to: patient.phone, ...fields, patient_id: ids[p], encounter_at: when,
         insurer: fields.payer === 'Insurance' ? patient.insurer : '', insurance_no: fields.payer === 'Insurance' ? patient.insurance_no : '',
       });
       if (claim) {

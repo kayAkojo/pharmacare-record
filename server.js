@@ -12,6 +12,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { CONSULTATION_TYPES, canonical, loadTemplates, checkDangerSigns } = require('./lib/templates.js');
+const { MAX_ATTEMPTS, normalisePhone, confirmationText, PROVIDERS, attemptSend } = require('./lib/sms.js');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -120,6 +121,28 @@ CREATE TABLE IF NOT EXISTS template_reviews (
   PRIMARY KEY (template_id, content_hash)
 );
 
+-- Patient SMS confirmations. The message itself is fixed once queued; only its delivery status changes.
+CREATE TABLE IF NOT EXISTS sms_messages (
+  id INTEGER PRIMARY KEY,
+  encounter_id INTEGER NOT NULL REFERENCES encounters(id),
+  to_phone TEXT NOT NULL,
+  body TEXT NOT NULL,
+  body_hash TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  status TEXT NOT NULL,
+  provider_ref TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  sent_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sms_enc ON sms_messages(encounter_id);
+CREATE TRIGGER IF NOT EXISTS sms_fixed BEFORE UPDATE OF encounter_id, to_phone, body, body_hash ON sms_messages
+  BEGIN SELECT RAISE(ABORT, 'an SMS message cannot be changed'); END;
+CREATE TRIGGER IF NOT EXISTS sms_no_delete BEFORE DELETE ON sms_messages
+  BEGIN SELECT RAISE(ABORT, 'the SMS log cannot be deleted'); END;
+
 CREATE INDEX IF NOT EXISTS idx_enc_patient ON encounters(patient_id);
 CREATE INDEX IF NOT EXISTS idx_enc_at ON encounters(encounter_at);
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity, entity_id);
@@ -214,7 +237,7 @@ function getSettings() {
   for (const r of db.prepare('SELECT key, value FROM settings').all()) out[r.key] = r.value;
   return out;
 }
-const SETTING_KEYS = ['pharmacy_name', 'pharmacy_address', 'pharmacy_phone', 'pharmacy_licence', 'currency', 'default_fee'];
+const SETTING_KEYS = ['pharmacy_name', 'pharmacy_address', 'pharmacy_phone', 'pharmacy_licence', 'currency', 'default_fee', 'sms_country_code'];
 function saveSettings(body) {
   const up = db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
   for (const k of SETTING_KEYS) if (body[k] !== undefined) up.run(k, str(body[k], 300));
@@ -317,6 +340,11 @@ function createEncounter(user, b) {
   data.minutes = Math.round(num(b.minutes));
   data.fee_consult = num(b.fee_consult);
   data.fee_medicines = num(b.fee_medicines);
+  data.sms = { consent: b.sms_consent === true, to: '' };
+  if (data.sms.consent) {
+    data.sms.to = normalisePhone(b.sms_to, getSettings().sms_country_code || '233');
+    if (!data.sms.to) throw bad('The phone number for the SMS does not look right. Check it, or untick the SMS box.');
+  }
   const total = Math.round((data.fee_consult + data.fee_medicines) * 100) / 100;
 
   if (b.template_id) {
@@ -345,7 +373,7 @@ function createEncounter(user, b) {
     encounterAt = d.toISOString();
   }
 
-  return tx(() => {
+  const out = tx(() => {
     const year = recordedAt.slice(0, 4);
     const n = db.prepare("SELECT COUNT(*) AS c FROM encounters WHERE ref LIKE ?").get(`PCR-${year}-%`).c + 1;
     const ref = `PCR-${year}-${String(n).padStart(6, '0')}`;
@@ -370,9 +398,48 @@ function createEncounter(user, b) {
     const id = Number(info.lastInsertRowid);
     db.prepare('INSERT INTO claims (encounter_id,status,updated_at,updated_by) VALUES (?,?,?,?)').run(id, 'Not submitted', recordedAt, user.id);
     audit(user, 'record.create', 'encounter', id, { ref, content_hash: hash });
+    if (data.sms.consent) queueSms(user, id, ref, encounterAt, data.sms.to);
     return { id, ref };
   });
+  if (data.sms.consent) setImmediate(processSmsQueue);
+  return out;
 }
+
+// ---------------------------------------------------------------- SMS
+
+function queueSms(user, encounterId, ref, encounterAt, to) {
+  const s = getSettings();
+  const body = confirmationText({ pharmacyName: s.pharmacy_name || 'Pharmacy', pharmacyPhone: s.pharmacy_phone || '', ref, at: encounterAt, timeZone: process.env.TZ || undefined });
+  const t = now();
+  const info = db.prepare('INSERT INTO sms_messages (encounter_id,to_phone,body,body_hash,provider,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)')
+    .run(encounterId, to, body, sha(body), s.sms_provider || 'test', 'queued', t, t);
+  audit(user, 'sms.queue', 'encounter', encounterId, { sms_id: Number(info.lastInsertRowid), to, body_hash: sha(body) });
+}
+
+let smsBusy = false;
+/** Send whatever is waiting, and retry failures, up to MAX_ATTEMPTS tries each. */
+async function processSmsQueue() {
+  if (smsBusy) return;
+  smsBusy = true;
+  try {
+    const rows = db.prepare("SELECT * FROM sms_messages WHERE status IN ('queued','failed') AND attempts < ? ORDER BY id LIMIT 20").all(MAX_ATTEMPTS);
+    for (const m of rows) {
+      const r = await attemptSend(m, PROVIDERS[m.provider]);
+      const at = now();
+      tx(() => {
+        db.prepare('UPDATE sms_messages SET status=?, provider_ref=?, error=?, attempts=attempts+1, sent_at=?, updated_at=? WHERE id=?')
+          .run(r.status, r.provider_ref, r.error, r.status === 'failed' ? '' : at, at, m.id);
+        audit(null, 'sms.result', 'encounter', m.encounter_id, { sms_id: m.id, status: r.status, provider_ref: r.provider_ref, error: r.error });
+      });
+    }
+  } catch (e) {
+    console.error('SMS queue problem:', e.message);
+  } finally {
+    smsBusy = false;
+  }
+}
+
+const SMS_COLUMNS = 'id, encounter_id, to_phone, body, provider, status, provider_ref, error, attempts, created_at, sent_at';
 
 function encounterFilters(q) {
   const where = [];
@@ -423,6 +490,7 @@ function verifyIntegrity() {
   const problems = [];
   const created = new Map(); // encounter id -> logged hash
   const addendaLogged = new Map();
+  const smsLogged = new Map();
   let prev = 'GENESIS';
   let count = 0;
   for (const r of db.prepare('SELECT * FROM audit_log ORDER BY id').all()) {
@@ -432,6 +500,7 @@ function verifyIntegrity() {
     prev = r.hash;
     if (r.action === 'record.create') created.set(r.entity_id, JSON.parse(r.detail).content_hash);
     if (r.action === 'addendum.create') addendaLogged.set(JSON.parse(r.detail).addendum_id, JSON.parse(r.detail).text_hash);
+    if (r.action === 'sms.queue') smsLogged.set(JSON.parse(r.detail).sms_id, JSON.parse(r.detail).body_hash);
   }
   const encounters = db.prepare('SELECT id, ref, content, content_hash FROM encounters').all();
   for (const e of encounters) {
@@ -446,6 +515,11 @@ function verifyIntegrity() {
     addendaLogged.delete(a.id);
   }
   for (const id of addendaLogged.keys()) problems.push(`An addendum (internal id ${id}) is in the audit log but missing from the database.`);
+  for (const m of db.prepare('SELECT id, body FROM sms_messages').all()) {
+    if (smsLogged.get(m.id) !== sha(m.body)) problems.push(`SMS #${m.id}: message text does not match the audit log.`);
+    smsLogged.delete(m.id);
+  }
+  for (const id of smsLogged.keys()) problems.push(`An SMS (internal id ${id}) is in the audit log but missing from the database.`);
   return { ok: problems.length === 0, problems, records: encounters.length, addenda: addenda.length, audit_entries: count, seal: prev, checked_at: now() };
 }
 
@@ -479,7 +553,7 @@ route('POST', '/api/setup', (ctx) => {
   if (!username || !fullName) throw bad('Your name and a username are required.');
   checkPassword(b.password);
   const id = tx(() => {
-    saveSettings({ currency: 'GHS', default_fee: '0', ...b });
+    saveSettings({ currency: 'GHS', default_fee: '0', sms_country_code: '233', ...b });
     const salt = crypto.randomBytes(16).toString('hex');
     const info = db.prepare('INSERT INTO users (username,full_name,role,licence_no,pass_hash,salt,created_at) VALUES (?,?,?,?,?,?,?)')
       .run(username, fullName, 'admin', str(b.licence_no, 100), hashPassword(b.password, salt), salt, now());
@@ -591,6 +665,7 @@ route('GET', '/api/encounters/:id', (ctx) => {
     intact: sha(e.content) === e.content_hash,
     addenda: db.prepare('SELECT id, author, created_at, text FROM addenda WHERE encounter_id = ? ORDER BY id').all(id),
     claim: db.prepare('SELECT status, amount_paid, note, updated_at FROM claims WHERE encounter_id = ?').get(id),
+    sms: db.prepare(`SELECT ${SMS_COLUMNS} FROM sms_messages WHERE encounter_id = ? ORDER BY id`).all(id),
     audit: db.prepare("SELECT at, username, action, detail FROM audit_log WHERE entity = 'encounter' AND entity_id = ? ORDER BY id").all(id),
   };
 });
@@ -622,6 +697,24 @@ route('PUT', '/api/encounters/:id/claim', (ctx) => {
     audit(ctx.user, 'claim.update', 'encounter', id, { status, amount_paid: paid, note, previous_status: before.status });
     return { ok: true };
   });
+});
+
+route('GET', '/api/sms', () => db.prepare(
+  `SELECT s.id, s.encounter_id, e.ref, s.to_phone, s.status, s.error, s.attempts, s.created_at, s.sent_at
+   FROM sms_messages s JOIN encounters e ON e.id = s.encounter_id ORDER BY s.id DESC LIMIT 30`
+).all());
+
+route('POST', '/api/sms/:id/retry', (ctx) => {
+  const id = Number(ctx.params.id);
+  const m = db.prepare('SELECT * FROM sms_messages WHERE id = ?').get(id);
+  if (!m) throw new HttpError(404, 'Message not found.');
+  if (m.status !== 'failed') throw bad('Only a failed message can be retried.');
+  tx(() => {
+    db.prepare("UPDATE sms_messages SET status='queued', attempts=0, error='', updated_at=? WHERE id=?").run(now(), id);
+    audit(ctx.user, 'sms.retry', 'encounter', m.encounter_id, { sms_id: id });
+  });
+  setImmediate(processSmsQueue);
+  return { ok: true };
 });
 
 route('GET', '/api/stats', () => {
@@ -663,6 +756,10 @@ route('GET', '/api/verify', () => verifyIntegrity());
 
 route('PUT', '/api/settings', (ctx) => {
   if (ctx.body.pharmacy_name !== undefined && !str(ctx.body.pharmacy_name)) throw bad('Pharmacy name is required.');
+  if (ctx.body.sms_country_code !== undefined && !/^\d{1,4}$/.test(str(ctx.body.sms_country_code).replace(/^\+/, ''))) {
+    throw bad('The country calling code should be 1 to 4 digits, e.g. 233.');
+  }
+  if (ctx.body.sms_country_code !== undefined) ctx.body.sms_country_code = str(ctx.body.sms_country_code).replace(/^\+/, '');
   tx(() => {
     saveSettings(ctx.body);
     audit(ctx.user, 'settings.update', '', null, getSettings());
@@ -822,6 +919,9 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: status === 500 ? 'Something went wrong on the server.' : e.message }));
   }
 });
+
+setInterval(processSmsQueue, 2 * 60 * 1000).unref();
+processSmsQueue();
 
 server.listen(PORT, HOST, () => {
   console.log(`PharmaCare Record is running:  http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);

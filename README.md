@@ -41,6 +41,22 @@ The templates live in `templates/conditions.json`. Edit that file to change
 them (the app will refuse to start, with a message saying what is wrong, if
 the file is broken). Changing anything in a template sends it back to draft.
 
+## Patient SMS confirmation
+
+When a record is saved, the app can text the patient: the pharmacy's name, the
+date and time of the visit, the record reference and the pharmacy's phone. It
+never names the illness or medicines, because phones are often shared. A tick
+box on the form controls it (ticked when the patient has a phone number; untick
+if the patient says no), and the patient's choice is part of the locked record.
+
+Every message is kept in a log that cannot be edited or deleted, with its
+delivery status, and the integrity check covers it. Failed messages are retried
+automatically every 2 minutes, up to 5 times, and can be retried by hand.
+
+**The app is in test mode:** messages are written and recorded but not sent.
+Real sending needs an account with an SMS company; adding one is a single entry
+in `lib/sms.js`. Set the country calling code (233 for Ghana) in Settings.
+
 ## Run it on a pharmacy computer
 
 1. Install Node.js 22.13 or newer from https://nodejs.org (one time).
