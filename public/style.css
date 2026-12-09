@@ -183,3 +183,11 @@ code.key { font-size: 1.05rem; letter-spacing: .06em; background: var(--brand-so
   pre.stored { font-size: 7pt; }
   a { color: inherit; text-decoration: none; }
 }
+
+/* Tablets and phones: everything that can be tapped is at least 40px tall. */
+@media (max-width: 1024px) {
+  button.link, .top button { min-height: 40px; padding: .45rem .4rem; display: inline-flex; align-items: center; }
+  button.chip { min-height: 40px; }
+  input:not([type=checkbox]):not([type=radio]), select { min-height: 40px; }
+  [data-fu] { margin-right: .3rem; }
+}

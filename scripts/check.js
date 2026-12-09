@@ -367,18 +367,39 @@ async function day() {
     if (!ok) throw new Error('The integrity check reported problems.');
   });
 
-  await step('phone size: no sideways scrolling', async () => {
-    await setWidth(375, true);
-    const bad = [];
-    for (const h of ['#/', '#/new', `#/record/${recordId}`, `#/evidence/${recordId}`, '#/claims', '#/settings']) {
-      await go(h);
-      if (!(await noSideways())) bad.push(h);
+  // Buttons and boxes smaller than this are hard to tap with a finger.
+  const SMALL_TAPS = `return [...document.querySelectorAll('#view button, #view a.btn, #view input:not([type=checkbox]):not([type=radio]):not([type=hidden]), #view select, #view textarea, nav a, .top button')]
+    .filter((el) => el.offsetParent && !el.closest('.no-touch-check'))
+    .map((el) => [el, el.getBoundingClientRect()]).filter(([, r]) => r.width > 0 && r.height < 36)
+    .map(([el, r]) => (el.id ? '#' + el.id : el.tagName.toLowerCase() + (el.className ? '.' + String(el.className).split(' ')[0] : '')) + ' "' + (el.textContent || el.name || '').trim().slice(0, 20) + '" ' + Math.round(r.height) + 'px');`;
+
+  await step('phone and tablet: no sideways scrolling, buttons big enough to tap', async () => {
+    const pid = (await api('GET', '/api/patients?q=Efua', null, cookie)).out[0].id;
+    const payerId = (await api('GET', '/api/payers', null, cookie)).out.payers[0].id;
+    const pages = ['#/', '#/new', `#/record/${recordId}`, `#/evidence/${recordId}`, `#/patient-copy/${recordId}`, '#/records', '#/patients', `#/patient/${pid}`,
+      '#/claims', `#/claim-sheet/${payerId}`, '#/report', '#/settings'];
+    const sideways = [], small = [];
+    for (const [width, name] of [[375, 'phone'], [768, 'tablet']]) {
+      await setWidth(width, true);
+      for (const h of pages) {
+        await go(h);
+        await new Promise((r) => setTimeout(r, 250));
+        if (!(await noSideways())) sideways.push(`${name} ${h}`);
+        for (const t of await js(SMALL_TAPS)) small.push(`${name} ${h}: ${t}`);
+      }
     }
+    await setWidth(375, true);
     await go(`#/record/${recordId}`);
-    await shot('07-phone-record');
+    await shot('07a-phone-record');
+    await go('#/');
+    await shot('07b-phone-dashboard');
+    await setWidth(768, true);
+    await go('#/new');
+    await shot('07c-tablet-new-record');
     await setWidth(1280);
-    if (bad.length) throw new Error('These pages scroll sideways on a phone: ' + bad.join(', '));
-    return '6 pages';
+    if (sideways.length) throw new Error('These pages scroll sideways: ' + sideways.join(', '));
+    if (small.length) throw new Error(`${small.length} things are too small to tap:\n      ` + [...new Set(small)].slice(0, 40).join('\n      '));
+    return `${pages.length} pages at 2 sizes`;
   });
 }
 
