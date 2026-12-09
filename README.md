@@ -92,7 +92,7 @@ warns if they are added back. Each export is written to the audit log.
 
 1. Install Node.js 22.13 or newer from https://nodejs.org (one time).
 2. Double-click `start.bat` (Windows), or run `node server.js`.
-3. Open http://localhost:3000 and complete the first-time setup.
+3. Open http://localhost:3080 and complete the first-time setup.
 
 `start.bat` stores everything in `C:\PharmaCareData`, deliberately outside OneDrive
 so patient data is not uploaded or damaged by syncing. (Running `node server.js`
@@ -101,7 +101,7 @@ directly uses a `data` folder next to the app instead, unless `DATA_DIR` is set.
 copy of your records.
 
 To use it from other computers or tablets in the same pharmacy, start it with
-`HOST=0.0.0.0` and open `http://<that-computer's-IP>:3000` on the others.
+`HOST=0.0.0.0` and open `http://<that-computer's-IP>:3080` on the others.
 
 ### Demo mode
 
@@ -136,7 +136,7 @@ Nothing is deployed yet: these are ready for when you choose a host.
 
 | Variable        | Default          | Meaning                                                             |
 |-----------------|------------------|---------------------------------------------------------------------|
-| `PORT`          | `3000`           | Port to listen on                                                   |
+| `PORT`          | `3080`           | Port to listen on                                                   |
 | `HOST`          | `127.0.0.1`      | `0.0.0.0` to accept other devices                                   |
 | `DATA_DIR`      | `./data`         | Where the database lives                                            |
 | `BACKUP_DIR`    | (Settings)       | Daily backup folder; overrides the one chosen in Settings          |

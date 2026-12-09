@@ -1,6 +1,6 @@
 # Opens PharmaCare Record. Starts the server first if it is not running, and says so plainly if it cannot.
 # Used by the desktop icon. Options are for testing: -Port 3999 -NoBrowser -DataDir <folder>
-param([int]$Port = 3000, [switch]$NoBrowser, [string]$DataDir = '')
+param([int]$Port = 3080, [switch]$NoBrowser, [string]$DataDir = '')
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path

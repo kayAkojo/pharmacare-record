@@ -3,7 +3,7 @@
  * PharmaCare Record — community pharmacy consultation & intervention records.
  * Zero dependencies: Node.js 22.13+ (uses the built-in node:sqlite module).
  *
- *   node server.js            -> http://localhost:3000
+ *   node server.js            -> http://localhost:3080
  *   PORT, HOST, DATA_DIR      -> environment overrides (see README)
  */
 const http = require('node:http');
@@ -21,7 +21,7 @@ const reports = require('./lib/reports.js');
 const totp = require('./lib/totp.js');
 const backup = require('./lib/backup.js');
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.PORT || 3080);
 const HOST = process.env.HOST || '127.0.0.1';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 // Hosted behind HTTPS: COOKIE_SECURE=1 marks the sign-in cookie HTTPS-only and asks browsers to always use HTTPS.
