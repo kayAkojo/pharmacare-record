@@ -374,3 +374,60 @@ test('evidence bundle: exact stored text, audit entries, integrity, logged', asy
   assert.ok(after.audit.some((a) => a.action === 'evidence.prepare'), 'preparing a bundle is logged');
   assert.equal((await admin('GET', '/api/encounters/999999/evidence')).status, 404);
 });
+
+test('safety: allergy warning must be acknowledged, follow-ups, ADR report', async () => {
+  const admin = client();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  const pat = (await admin('POST', '/api/patients', { full_name: 'Safety Patient', allergies: 'Penicillin (rash)', phone: '020 000 0001' })).body;
+  const base = { patient_id: pat.id, type: 'Minor ailment consultation', complaint: 'Sore throat' };
+  const amox = [{ name: 'Amoxicillin', strength: '500 mg', qty: '15' }];
+
+  // Allergy: refused until the pharmacist confirms, then the warning is kept in the record.
+  let r = await admin('POST', '/api/allergy-check', { patient_id: pat.id, medicines: amox });
+  assert.deepEqual([r.body.alerts.length, r.body.list], [1, 'draft']);
+  r = await admin('POST', '/api/encounters', { ...base, medicines: amox });
+  assert.equal(r.status, 409);
+  assert.match(r.body.error, /Allergy warning: .*Amoxicillin belongs to penicillins/);
+  r = await admin('POST', '/api/encounters', { ...base, medicines: amox, allergy_ack: true });
+  assert.equal(r.status, 200);
+  let rec = (await admin('GET', `/api/encounters/${r.body.id}`)).body;
+  assert.equal(rec.content.data.allergy_alerts.length, 1);
+  assert.deepEqual([rec.content.data.allergy_alerts[0].acknowledged, rec.content.data.allergy_alerts[0].list], [true, 'draft']);
+  assert.equal((await admin('POST', '/api/encounters', { ...base, medicines: [{ name: 'Paracetamol' }] })).status, 200, 'no clash, no question');
+
+  // The list is approved by a pharmacist; later warnings say so.
+  const list = (await admin('GET', '/api/allergy-groups')).body;
+  assert.equal(list.review, null);
+  assert.equal((await admin('POST', '/api/allergy-groups/review', { hash: 'old' })).status, 409);
+  assert.equal((await admin('POST', '/api/allergy-groups/review', { hash: list.hash })).status, 200);
+  assert.match((await admin('GET', '/api/allergy-groups')).body.review.reviewer, /Test Pharmacist/);
+  r = await admin('POST', '/api/encounters', { ...base, medicines: amox, allergy_ack: true });
+  assert.equal((await admin('GET', `/api/encounters/${r.body.id}`)).body.content.data.allergy_alerts[0].list, 'approved');
+
+  // Follow-ups: overdue, today and this week are listed; next month is not.
+  const day = (n) => new Date(Date.now() + n * 864e5).toLocaleDateString('en-CA');
+  const mk = async (n) => (await admin('POST', '/api/encounters', { ...base, follow_up: `Check in ${n}`, follow_up_date: day(n) })).body.id;
+  const ids = { past: await mk(-2), today: await mk(0), soon: await mk(3), later: await mk(30) };
+  assert.equal((await admin('POST', '/api/encounters', { ...base, follow_up_date: 'next week' })).status, 400);
+  let due = (await admin('GET', '/api/followups')).body.map((f) => f.id);
+  assert.deepEqual(due, [ids.past, ids.today, ids.soon]);
+  assert.equal((await admin('POST', `/api/encounters/${ids.past}/followup-done`, { note: '' })).status, 400, 'a note is needed');
+  assert.equal((await admin('POST', `/api/encounters/${ids.past}/followup-done`, { note: 'Phoned: much better.' })).status, 200);
+  assert.equal((await admin('POST', `/api/encounters/${ids.past}/followup-done`, { note: 'again' })).status, 400, 'done only once');
+  due = (await admin('GET', '/api/followups')).body.map((f) => f.id);
+  assert.deepEqual(due, [ids.today, ids.soon]);
+  rec = (await admin('GET', `/api/encounters/${ids.past}`)).body;
+  assert.equal(rec.addenda.at(-1).text, 'Follow-up done: Phoned: much better.');
+  assert.ok(rec.followup_done.done_at);
+
+  // ADR report: essentials required, stored in the locked record.
+  const adrType = 'Suspected adverse drug reaction';
+  r = await admin('POST', '/api/encounters', { patient_id: pat.id, type: adrType, adr: { suspect_medicine: 'Co-trimoxazole' } });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /Describe the reaction/);
+  r = await admin('POST', '/api/encounters', { patient_id: pat.id, type: adrType, adr: { reaction: 'Widespread itchy rash', suspect_medicine: 'Co-trimoxazole', onset_date: day(-1), outcome: 'Recovering', serious: ['Other medically important'] } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  rec = (await admin('GET', `/api/encounters/${r.body.id}`)).body;
+  assert.equal(rec.content.data.adr.suspect_medicine, 'Co-trimoxazole');
+  assert.equal(rec.content.data.complaint, 'Suspected reaction to Co-trimoxazole: Widespread itchy rash');
+});

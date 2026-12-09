@@ -98,7 +98,7 @@ async function render() {
   const [pathPart, queryPart] = hash.slice(1).split('?');
   const seg = pathPart.split('/').filter(Boolean);
   if (!S.payerData) S.payerData = await api('GET', '/api/payers').catch(() => null);
-  const active = '#/' + (seg[0] === 'claim-sheet' ? 'claims' : seg[0] === 'record' || seg[0] === 'evidence' ? 'records' : seg[0] === 'patient' ? 'patients' : seg[0] || '');
+  const active = '#/' + (seg[0] === 'claim-sheet' ? 'claims' : ['record', 'evidence', 'adr'].includes(seg[0]) ? 'records' : seg[0] === 'patient' ? 'patients' : seg[0] || '');
   app.innerHTML = `
     <header class="top"><div class="top-in">
       <div class="brand">${esc(S.settings.pharmacy_name || 'PharmaCare Record')}<small>Consultation &amp; intervention records</small></div>
@@ -120,6 +120,7 @@ async function render() {
     else if (seg[0] === 'claims') await claimsView(view);
     else if (seg[0] === 'claim-sheet') await claimSheetView(view, seg[1], q);
     else if (seg[0] === 'evidence') await evidenceView(view, seg[1]);
+    else if (seg[0] === 'adr') await adrView(view, seg[1]);
     else if (seg[0] === 'settings') await settingsView(view);
     else view.innerHTML = '<p>Page not found.</p>';
   } catch (e) {
@@ -177,7 +178,7 @@ function setupView(app) {
 // ------------------------------------------------------------------ dashboard
 
 async function dashboardView(view) {
-  const [st, recent] = await Promise.all([api('GET', '/api/stats'), api('GET', '/api/encounters')]);
+  const [st, recent, due] = await Promise.all([api('GET', '/api/stats'), api('GET', '/api/encounters'), api('GET', '/api/followups')]);
   view.innerHTML = `
     <div class="row spread" style="margin-bottom:1rem"><h1 style="margin:0">Dashboard</h1><a class="btn primary big" href="#/new">+ New consultation record</a></div>
     <div class="stats">
@@ -187,8 +188,26 @@ async function dashboardView(view) {
       <div class="stat"><b>${money(st.outstanding.value)}</b><span>Insurance claims outstanding (${st.outstanding.c})</span></div>
       <div class="stat"><b>${st.referrals}</b><span>Referrals this month</span></div>
     </div>
+    ${followupsCard(due)}
     ${st.byType.length ? `<div class="card"><h2>This month by type</h2><div class="row">${st.byType.map((t) => `<span class="badge">${esc(t.type)}: ${t.c}</span>`).join('')}</div></div>` : ''}
     <div class="card"><h2>Recent records</h2>${recordsTable(recent.slice(0, 15))}</div>`;
+  $$('[data-fudone]').forEach((b) => (b.onclick = async () => {
+    const note = prompt(`How did the follow-up for ${b.dataset.name} go? (This is added to the record as a dated note.)`);
+    if (!note) return;
+    try { await api('POST', `/api/encounters/${b.dataset.fudone}/followup-done`, { note }); toast('Follow-up recorded.'); dashboardView(view); } catch (err) { fail(err); }
+  }));
+}
+
+/** Follow-ups grouped Overdue / Today / This week, each with a Done button. */
+function followupsCard(rows) {
+  const today = new Date().toLocaleDateString('en-CA');
+  const groups = [['Overdue', rows.filter((r) => r.due < today)], ['Today', rows.filter((r) => r.due === today)], ['This week', rows.filter((r) => r.due > today)]];
+  return `<div class="card"><h2>Follow-ups</h2>${rows.length ? groups.filter(([, g]) => g.length).map(([t, g]) => `
+    <h3 class="${t === 'Overdue' ? 'bad-text' : ''}">${t} (${g.length})</h3><ul class="fu">${g.map((r) => `<li>
+      <div><a href="#/record/${r.id}"><b>${esc(r.patient_name)}</b></a> · ${esc(r.plan || r.type)}<br>
+        <span class="small muted">Due ${fmtD(r.due)}${r.phone ? ' · ' + esc(r.phone) : ''} · ${esc(r.ref)}</span></div>
+      <button type="button" data-fudone="${r.id}" data-name="${esc(r.patient_name)}">Done</button></li>`).join('')}</ul>`).join('')
+    : '<p class="small muted">Nothing due this week. Set a “Follow-up due on” date on a record to see it here.</p>'}</div>`;
 }
 
 // ------------------------------------------------------------------ patients
@@ -286,6 +305,7 @@ async function newRecordView(view, q) {
         ${f('Action taken', 'rx_action', { area: true, wide: true })}
         ${f("Prescriber's response", 'rx_response', { area: true, wide: true, placeholder: 'Who you spoke to, when, and what was agreed' })}
       </div>${check('Prescriber was contacted', 'rx_prescriber_contacted')}</details>
+      ${adrSection()}
       </div>
 
       <div class="card"><h2>3. Assessment and action</h2><div class="grid">
@@ -294,9 +314,11 @@ async function newRecordView(view, q) {
       <h3>Medicines supplied</h3>
       <div class="table-wrap"><table class="meds"><thead><tr><th>Medicine</th><th>Strength / form</th><th>Directions</th><th>Qty</th><th></th></tr></thead><tbody id="meds"></tbody></table></div>
       <button type="button" id="addmed" class="link">+ Add medicine</button>
+      <div id="allergybox" aria-live="polite"></div>
       <div class="grid" style="margin-top:1rem">
         ${f('Advice and counselling given', 'advice', { area: true, wide: true, placeholder: 'How to take, side effects explained, non-drug advice, when to come back or seek care' })}
         ${f('Follow-up plan', 'follow_up', { placeholder: 'e.g. Return in 3 days if no better' })}
+        <label class="f"><span>Follow-up due on</span><input type="date" name="follow_up_date"><small class="row" style="gap:.3rem;margin-top:.3rem">${[['+2 days', 2], ['+1 week', 7], ['+2 weeks', 14], ['+1 month', 30]].map(([t, n]) => `<button type="button" class="link" data-fu="${n}">${t}</button>`).join('')}</small></label>
         ${f('Outcome', 'outcome', { options: ['', 'Treated at pharmacy', 'Advice only — no medicine supplied', 'Referred', 'Prescription clarified and dispensed', 'Prescription not dispensed', 'Patient declined advice', 'Other'] })}
       </div>
       ${check('Patient was referred to another provider', 'referred')}
@@ -380,7 +402,30 @@ async function newRecordView(view, q) {
   $('#addmed').onclick = addMed;
   addMed();
 
-  rec.type.onchange = () => { if (rec.type.value === 'Prescription intervention') $('#rxbox').open = true; };
+  rec.type.onchange = () => {
+    if (rec.type.value === 'Prescription intervention') $('#rxbox').open = true;
+    $('#adrbox').hidden = rec.type.value !== S.lists.adr.type;
+    if (!$('#adrbox').hidden) $('#adrbox').open = true;
+  };
+  $$('[data-fu]').forEach((b) => (b.onclick = () => {
+    const d = new Date(); d.setDate(d.getDate() + Number(b.dataset.fu));
+    rec.follow_up_date.value = d.toLocaleDateString('en-CA');
+  }));
+  // Live allergy warnings while medicines are typed (the server checks again when saving).
+  let allergyTimer;
+  const allergyAlerts = async () => {
+    if (!patient) return { alerts: [] };
+    const medicines = $$('#meds [data-m="name"]').map((i) => ({ name: i.value }));
+    return api('POST', '/api/allergy-check', { patient_id: patient.id, allergy_check: rec.allergy_check.value, medicines });
+  };
+  const showAllergy = async () => {
+    const r = await allergyAlerts().catch(() => ({ alerts: [] }));
+    $('#allergybox').innerHTML = r.alerts.length ? `<div class="note bad" style="margin-top:.6rem"><b>Allergy warning</b>${r.list === 'draft' ? ' <span class="small">(draft list, not yet approved by a pharmacist)</span>' : ''}<ul>${r.alerts.map((a) => `<li>${esc(a.reason)}</li>`).join('')}</ul></div>` : '';
+    return r;
+  };
+  rec.addEventListener('input', (e) => {
+    if (e.target.matches('[data-m="name"], [name="allergy_check"]')) { clearTimeout(allergyTimer); allergyTimer = setTimeout(showAllergy, 400); }
+  });
   rec.referred.onchange = () => { $('#refbox').hidden = !rec.referred.checked; };
   rec.sms_consent.onchange = () => { $('#smsbox').hidden = !rec.sms_consent.checked; };
   const sig = signaturePad($('#sigpad'), $('#sigclear'), $('#sigstate'));
@@ -456,6 +501,13 @@ async function newRecordView(view, q) {
     }
     if (!body.consent && !confirm('Consent is not ticked. Save the record anyway?')) return;
     if (sig.signed()) body.signature = { image: $('#sigpad').toDataURL('image/png'), signer: $('#signer').value };
+    if (body.type === S.lists.adr.type) body.adr = readAdr();
+    const al = await showAllergy();
+    if (al.alerts.length) {
+      const lines = ['ALLERGY WARNING', '', ...al.alerts.map((a) => '• ' + a.reason), '', 'Have you checked this with the patient, and do you still want to save?'];
+      if (!confirm(lines.join('\n'))) return;
+      body.allergy_ack = true;
+    }
     $('#save').disabled = true;
     try {
       const out = await api('POST', '/api/encounters', body);
@@ -463,6 +515,48 @@ async function newRecordView(view, q) {
       location.hash = '#/record/' + out.id;
     } catch (err) { fail(err); $('#save').disabled = false; }
   };
+}
+
+const ADR_DATES = ['onset_date', 'stop_date', 'start_date', 'end_date'];
+const ADR_WIDE = ['reaction', 'other_medicines', 'relevant_history'];
+
+/** The suspected adverse drug reaction part of the form (shown only for that type of record). */
+function adrSection() {
+  const A = S.lists.adr;
+  return `<details id="adrbox" hidden><summary>Suspected adverse drug reaction (for the national report)</summary>
+    <p class="small muted">Headings follow the usual national reporting (“blue”) form. Check them against the current official form before sending a report.</p>
+    <div class="grid">${Object.entries(A.fields).map(([k, label]) => `<label class="f ${ADR_WIDE.includes(k) ? 'wide' : ''}"><span>${esc(label)}${['reaction', 'suspect_medicine'].includes(k) ? ' *' : ''}</span>
+      ${ADR_WIDE.includes(k) ? `<textarea data-adr="${k}" rows="2"></textarea>` : `<input data-adr="${k}" type="${ADR_DATES.includes(k) ? 'date' : 'text'}">`}</label>`).join('')}
+      <label class="f"><span>Outcome</span><select data-adr="outcome">${A.outcomes.map((o) => `<option>${esc(o)}</option>`).join('')}</select></label>
+      <label class="f"><span>Action taken with the medicine</span><select data-adr="action">${A.actions.map((o) => `<option>${esc(o)}</option>`).join('')}</select></label></div>
+    <p class="small" style="margin-bottom:.2rem"><b>Was it serious?</b> Tick all that apply.</p>
+    <div class="row">${A.serious.map((x) => `<label class="check"><input type="checkbox" data-adr-serious value="${esc(x)}"><span>${esc(x)}</span></label>`).join('')}</div></details>`;
+}
+const readAdr = () => ({
+  ...Object.fromEntries($$('[data-adr]').map((i) => [i.dataset.adr, i.value])),
+  serious: $$('[data-adr-serious]').filter((i) => i.checked).map((i) => i.value),
+});
+
+/** A printable suspected-ADR report from a locked record. */
+async function adrView(view, id) {
+  const r = await api('GET', '/api/encounters/' + id);
+  const c = r.content, a = c.data.adr, p = c.patient, s = S.settings, F = S.lists.adr.fields;
+  if (!a) throw new Error('This record is not an adverse drug reaction report.');
+  const initials = p.full_name.split(/\s+/).map((w) => w[0]).join('').toUpperCase();
+  view.innerHTML = `<div class="row spread no-print" style="margin-bottom:1rem"><a href="#/record/${id}">← Back to the record</a><button class="primary" id="print">Print</button></div>
+    <div class="card adrform">
+      <h1 style="margin:0 0 .2rem">Suspected adverse drug reaction report</h1>
+      <p class="small">Prepared from locked record ${esc(c.ref)}. <span class="badge warn">Layout to check</span> Copy onto, or attach to, the current national reporting form if it differs.</p>
+      <h3>1. Patient</h3>${kv([['Initials', initials], ['Date of birth / age', p.dob ? `${fmtD(p.dob)} (${age(p.dob)})` : ''], ['Sex', p.sex], ['Weight', c.data.weight ? c.data.weight + ' kg' : ''], ['Pregnancy', c.data.pregnancy], ['Known allergies', p.allergies]])}
+      <h3>2. Reaction</h3>${kv([[F.reaction, a.reaction], [F.onset_date, a.onset_date && fmtD(a.onset_date)], [F.stop_date, a.stop_date && fmtD(a.stop_date)], ['Outcome', a.outcome], ['Serious', a.serious.length ? a.serious.join(', ') : 'No'], [F.rechallenge, a.rechallenge]])}
+      <h3>3. Suspected medicine</h3>${kv([[F.suspect_medicine, a.suspect_medicine], [F.suspect_brand, a.suspect_brand], [F.batch_no, a.batch_no], [F.manufacturer, a.manufacturer], [F.dose, a.dose], [F.route, a.route],
+        [F.start_date, a.start_date && fmtD(a.start_date)], [F.end_date, a.end_date && fmtD(a.end_date)], [F.indication, a.indication], ['Action taken', a.action]])}
+      <h3>4. Other information</h3>${kv([[F.other_medicines, a.other_medicines], [F.relevant_history, a.relevant_history], ['Pharmacist assessment', c.data.assessment], ['Advice given', c.data.advice]])}
+      <h3>5. Reporter</h3>${kv([['Name', c.recorded_by.full_name], ['Profession', c.recorded_by.role === 'staff' ? 'Pharmacy staff' : 'Pharmacist'], ['Registration no.', c.recorded_by.licence_no],
+        ['Facility', s.pharmacy_name], ['Address', s.pharmacy_address], ['Phone', s.pharmacy_phone], ['Date of report', fmtD(c.recorded_at)]])}
+      <div class="sign"><div>Reporter’s signature and date</div><div>Pharmacy stamp</div></div>
+    </div>`;
+  $('#print').onclick = () => window.print();
 }
 
 /** A simple pad to sign on with a finger, pen or mouse. */
@@ -550,7 +644,10 @@ function recordDoc(r, o = {}) {
       ${kv([['Assessment', d.assessment]])}
       ${d.medicines.length ? `<div class="table-wrap" style="margin:.5rem 0"><table><thead><tr><th>Medicine supplied</th><th>Strength / form</th><th>Directions</th><th>Qty</th></tr></thead><tbody>
         ${d.medicines.map((m) => `<tr><td>${esc(m.name)}</td><td>${esc(m.strength)}</td><td>${esc(m.directions)}</td><td>${esc(m.qty)}</td></tr>`).join('')}</tbody></table></div>` : ''}
-      ${kv([['Advice and counselling', d.advice], ['Referred', d.referred], ['Referred to', d.referral_to], ['Referral reason / urgency', d.referral_reason], ['Follow-up plan', d.follow_up], ['Outcome', d.outcome]])}
+      ${(d.allergy_alerts || []).length ? `<div class="note warn" style="margin:.5rem 0"><b>Allergy warning shown and checked by the pharmacist before saving</b>${d.allergy_alerts[0].list === 'draft' ? ' (draft list)' : ''}:<ul>${d.allergy_alerts.map((a) => `<li>${esc(a.reason)}</li>`).join('')}</ul></div>` : ''}
+      ${kv([['Advice and counselling', d.advice], ['Referred', d.referred], ['Referred to', d.referral_to], ['Referral reason / urgency', d.referral_reason], ['Follow-up plan', d.follow_up],
+        ['Follow-up due', d.follow_up_date ? fmtD(d.follow_up_date) + (r.followup_done ? ` (done ${fmtDT(r.followup_done.done_at)}, see addenda)` : '') : ''], ['Outcome', d.outcome]])}
+      ${d.adr ? `<h3>Suspected adverse drug reaction</h3>${kv([...Object.entries(S.lists.adr.fields).map(([k, label]) => [label, ADR_DATES.includes(k) && d.adr[k] ? fmtD(d.adr[k]) : d.adr[k]]), ['Outcome', d.adr.outcome], ['Action taken', d.adr.action], ['Serious', d.adr.serious.length ? d.adr.serious.join(', ') : 'No']])}` : ''}
       <h3>Fees</h3>
       ${kv([['Consultation / service fee', money(d.fee_consult)], ['Medicines', money(d.fee_medicines)], ['Total', money(c.total)], ['Payer', c.payer], ['Insurer / scheme', d.insurer], ['Insurance / member no.', d.insurance_no]])}
       ${d.sms ? `<h3>SMS confirmation</h3>${!d.sms.consent ? kv([['SMS', 'Patient did not agree to an SMS']]) : r.sms.map((m) => `
@@ -578,7 +675,7 @@ async function recordView(view, id) {
   const c = r.content, p = c.patient;
   view.innerHTML = `
     <div class="row spread no-print" style="margin-bottom:1rem"><a href="#/records">← All records</a>
-      <div class="row"><a class="btn" href="#/patient/${p.id}">Patient history</a><a class="btn" href="#/evidence/${id}">Evidence bundle</a><button class="primary" id="print">Print / save as PDF</button></div></div>
+      <div class="row"><a class="btn" href="#/patient/${p.id}">Patient history</a>${c.data.adr ? `<a class="btn" href="#/adr/${id}">ADR report form</a>` : ''}<a class="btn" href="#/evidence/${id}">Evidence bundle</a><button class="primary" id="print">Print / save as PDF</button></div></div>
     ${recordDoc(r)}
 
     <form class="card no-print" id="addendum"><h2>Add an addendum</h2>
@@ -807,6 +904,7 @@ async function settingsView(view) {
   const canReview = S.user.role !== 'staff' && !!S.user.licence_no;
   const smsLog = await api('GET', '/api/sms');
   const seals = await api('GET', '/api/seals');
+  const allergy = await api('GET', '/api/allergy-groups');
   const roleName = { admin: 'Administrator', pharmacist: 'Pharmacist', staff: 'Pharmacy staff' };
   view.innerHTML = `<h1>Settings</h1>
     <div class="card"><h2>Check that records are intact</h2>
@@ -827,6 +925,12 @@ async function settingsView(view) {
         : '<span class="badge warn">Draft: needs review</span>'}</td>
         <td class="num"><button class="link" data-tview="${i}">${t.review || !canReview ? 'View' : 'Review'}</button></td></tr>`).join('')}
       </tbody></table></div><div id="tdetail"></div></div>
+    <div class="card"><h2>Allergy warning list</h2>
+      <p class="small muted">When a medicine on a record may clash with the patient’s allergies, the app warns before saving. The groups of medicines it uses were written by software and must be checked by a pharmacist (including local brand names) and approved here.</p>
+      <p>${allergy.review ? `<span class="badge ok">Approved</span> <span class="small muted">${esc(allergy.review.reviewer)}, ${fmtD(allergy.review.reviewed_at)}</span>` : '<span class="badge warn">Draft: needs review</span>'}</p>
+      <details><summary>See the ${allergy.groups.length} groups</summary><div class="table-wrap"><table><thead><tr><th>Group</th><th>Warns when the allergies mention</th><th>Medicines it covers</th></tr></thead><tbody>
+        ${allergy.groups.map((g) => `<tr><td>${esc(g.name)}</td><td class="small">${esc(g.allergy_words.join(', '))}</td><td class="small">${esc(g.medicines.join(', '))}</td></tr>`).join('')}</tbody></table></div>
+        ${allergy.review ? '' : canReview ? '<button class="primary" id="approveallergy" type="button">I have checked this list and approve it for use</button>' : '<p class="small muted">Only a pharmacist with a registration number on their account can approve the list.</p>'}</details></div>
     <div class="card"><h2>Text messages (SMS)</h2>
       <p><b>Mode:</b> ${(S.settings.sms_provider || 'test') === 'test'
         ? 'Test mode. Messages are written and recorded, but none leave the pharmacy. Real sending needs an account with an SMS company.'
@@ -896,6 +1000,10 @@ async function settingsView(view) {
     };
     $('#tdetail').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }));
+  if ($('#approveallergy')) $('#approveallergy').onclick = async () => {
+    if (!confirm(`Approve the allergy warning list under your name, ${S.user.full_name}? This is recorded permanently.`)) return;
+    try { await api('POST', '/api/allergy-groups/review', { hash: allergy.hash }); toast('Allergy list approved.'); settingsView(view); } catch (err) { fail(err); }
+  };
   if ($('#stampnow')) $('#stampnow').onclick = async (e) => {
     e.target.disabled = true;
     try {

@@ -152,6 +152,7 @@ async function day() {
     });
     cookie = (await api('POST', '/api/login', USER)).cookie;
     await api('POST', '/api/payers', { name: 'Check Health', kind: 'insurer', aliases: ['CHK'] }, cookie);
+    await api('POST', '/api/patients', { full_name: 'Kojo Allergic', dob: '1980-01-01', sex: 'Male', allergies: 'Penicillin' }, cookie);
     await api('POST', '/api/patients', { full_name: 'Efua Check', dob: '1990-05-01', sex: 'Female', phone: '024 000 0999', insurer: 'Check Health', insurance_no: 'CH-1' }, cookie);
   });
 
@@ -224,6 +225,40 @@ async function day() {
     await cdp('Emulation.setEmulatedMedia', { media: '' });
     if (!pages) throw new Error('Exhibits do not start on a new page when printed.');
     return '6 exhibits, each on its own printed page';
+  });
+
+  await step('allergy warning, follow-up date and dashboard follow-ups', async () => {
+    await go('#/new');
+    await js(`const q = document.querySelector('#pq'); q.value = 'Kojo'; q.dispatchEvent(new Event('input', { bubbles: true })); return 1;`);
+    await waitFor(`document.querySelector('#presults button')`, 'the allergic patient');
+    await js(`document.querySelector('#presults button').click(); return 1;`);
+    await waitFor(`document.querySelector('#rec .patient-chosen, #rec') && document.querySelector('#rec').complaint`, 'the form');
+    await js(`const r = document.querySelector('#rec'); r.complaint.value = 'Sore throat';
+      if (!document.querySelector('#meds [data-m="name"]')) document.querySelector('#addmed').click();
+      const m = document.querySelector('#meds [data-m="name"]'); m.value = 'Amoxicillin'; m.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-fu="7"]').click(); r.consent.checked = true; return 1;`);
+    await waitFor(`document.querySelector('#allergybox .note.bad')`, 'the allergy warning');
+    await js(`document.querySelector('#allergybox').scrollIntoView({ block: 'center' }); return 1;`);
+    await shot('04a-allergy-warning');
+    await js(`window.confirm = () => true; document.querySelector('#rec').requestSubmit(); return 1;`);
+    await waitFor(`/^#\\/record\\/\\d+$/.test(location.hash) && document.querySelector('#view h3')`, 'the saved record');
+    const text = await js(`return document.querySelector('#view').innerText;`);
+    if (!text.includes('Allergy warning shown and checked by the pharmacist')) throw new Error('The record does not show the allergy warning.');
+    if (!text.includes('Follow-up due')) throw new Error('The record does not show the follow-up date.');
+    await go('#/');
+    await waitFor(`[...document.querySelectorAll('.fu li')].some((li) => li.textContent.includes('Kojo Allergic'))`, 'the follow-up on the dashboard');
+    await shot('04b-dashboard-followups');
+  });
+
+  await step('adverse drug reaction report form', async () => {
+    const pid = (await api('GET', '/api/patients?q=Kojo', null, cookie)).out[0].id;
+    const id = (await api('POST', '/api/encounters', { patient_id: pid, type: 'Suspected adverse drug reaction', consent: true,
+      adr: { reaction: 'Itchy rash on arms', suspect_medicine: 'Co-trimoxazole', outcome: 'Recovering', serious: [] } }, cookie)).out.id;
+    await go(`#/adr/${id}`);
+    await waitFor(`document.querySelector('.adrform')`, 'the ADR form');
+    const text = await js(`return document.querySelector('.adrform').innerText;`);
+    if (!text.includes('Co-trimoxazole') || !text.includes('Initials')) throw new Error('The ADR form is missing details.');
+    await shot('04c-adr-form');
   });
 
   await step('claim file for the insurer', async () => {

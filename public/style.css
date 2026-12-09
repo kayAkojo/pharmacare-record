@@ -143,6 +143,10 @@ dl.kv dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 pre.stored { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .72rem; background: #f7f9f8; border: 1px solid var(--line); border-radius: 6px; padding: .6rem; }
 .howto li { margin-bottom: .7rem; }
 .howto code, .exhibit code { overflow-wrap: anywhere; font-size: .8rem; background: #f1f4f3; padding: .05rem .3rem; border-radius: 4px; }
+.fu { list-style: none; padding: 0; margin: 0 0 .6rem; }
+.fu li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .55rem 0; border-bottom: 1px solid var(--line); }
+.bad-text { color: var(--bad); }
+#adrbox[open] { background: var(--warn-soft); border-radius: 8px; padding: .4rem .8rem .8rem; }
 .sigshow img { max-width: 300px; width: 100%; border-bottom: 1px solid var(--ink); display: block; }
 #toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); z-index: 20; max-width: 92vw; }
 #toast div { background: #17231f; color: #fff; padding: .7rem 1.1rem; border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.25); }

@@ -16,6 +16,7 @@ const { MAX_ATTEMPTS, normalisePhone, confirmationText, PROVIDERS, attemptSend }
 const claimsLib = require('./lib/claims.js');
 const tsa = require('./lib/timestamp.js');
 const files = require('./lib/files.js');
+const safety = require('./lib/safety.js');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -166,6 +167,18 @@ CREATE TRIGGER IF NOT EXISTS att_no_update BEFORE UPDATE ON attachments
   BEGIN SELECT RAISE(ABORT, 'an attachment cannot be changed'); END;
 CREATE TRIGGER IF NOT EXISTS att_no_delete BEFORE DELETE ON attachments
   BEGIN SELECT RAISE(ABORT, 'an attachment cannot be deleted'); END;
+
+-- Follow-ups that have been done (each closed once, with an addendum saying how).
+CREATE TABLE IF NOT EXISTS followups_done (
+  encounter_id INTEGER PRIMARY KEY REFERENCES encounters(id),
+  addendum_id INTEGER NOT NULL,
+  user_id INTEGER,
+  done_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS fu_no_update BEFORE UPDATE ON followups_done
+  BEGIN SELECT RAISE(ABORT, 'a follow-up cannot be reopened'); END;
+CREATE TRIGGER IF NOT EXISTS fu_no_delete BEFORE DELETE ON followups_done
+  BEGIN SELECT RAISE(ABORT, 'a follow-up cannot be reopened'); END;
 
 -- Outside timestamps of the audit log's seal (RFC 3161 receipts). Never changed or deleted.
 CREATE TABLE IF NOT EXISTS seals (
@@ -383,7 +396,13 @@ function createEncounter(user, b) {
   const data = {};
   for (const f of TEXT_FIELDS) data[f] = str(b[f]);
   for (const f of BOOL_FIELDS) data[f] = b[f] === true;
+  if (type === safety.ADR_TYPE) {
+    try { data.adr = safety.cleanAdr(b.adr, str); } catch (e) { throw bad(e.message); }
+    if (!data.complaint) data.complaint = `Suspected reaction to ${data.adr.suspect_medicine}: ${data.adr.reaction}`.slice(0, 2000);
+  }
   if (!data.complaint && !data.rx_problem) throw bad('Describe the presenting complaint or the problem identified.');
+  data.follow_up_date = str(b.follow_up_date, 10);
+  if (data.follow_up_date && (!/^\d{4}-\d{2}-\d{2}$/.test(data.follow_up_date) || isNaN(new Date(data.follow_up_date)))) throw bad('The follow-up date is not valid.');
 
   data.medicines = (Array.isArray(b.medicines) ? b.medicines : [])
     .slice(0, 40)
@@ -398,6 +417,12 @@ function createEncounter(user, b) {
     if (!data.sms.to) throw bad('The phone number for the SMS does not look right. Check it, or untick the SMS box.');
   }
   const total = Math.round((data.fee_consult + data.fee_medicines) * 100) / 100;
+  // Allergy warnings are worked out here (not trusted from the browser) and kept in the locked record.
+  const alerts = safety.allergyAlerts([patient.allergies, data.allergy_check], data.medicines);
+  if (alerts.length && b.allergy_ack !== true) {
+    throw new HttpError(409, 'Allergy warning: ' + alerts.map((a) => a.reason).join(' ') + ' Check with the patient before saving.');
+  }
+  data.allergy_alerts = alerts.map((a) => ({ ...a, acknowledged: true, list: allergyListReview() ? 'approved' : 'draft' }));
   // Optional on-screen signature: its fingerprint goes into the locked record, the picture into attachments.
   let signature = null;
   data.signature = null;
@@ -638,7 +663,10 @@ route('GET', '/api/state', (ctx) => {
     setupNeeded,
     user: publicUser(ctx.user),
     settings: ctx.user ? getSettings() : { pharmacy_name: getSettings().pharmacy_name || '' },
-    lists: { types: TYPES, payers: PAYERS, claimPayers: CLAIM_PAYERS, claimStatuses: CLAIM_STATUSES, roles: ROLES },
+    lists: {
+      types: TYPES, payers: PAYERS, claimPayers: CLAIM_PAYERS, claimStatuses: CLAIM_STATUSES, roles: ROLES,
+      adr: { type: safety.ADR_TYPE, fields: safety.ADR_TEXT_FIELDS, outcomes: safety.ADR_OUTCOMES, serious: safety.ADR_SERIOUS, actions: safety.ADR_ACTIONS },
+    },
   };
 }, { open: true });
 
@@ -731,6 +759,65 @@ route('PUT', '/api/patients/:id', (ctx) => {
 // --- consultation templates
 route('GET', '/api/templates', () => TEMPLATES.map((t) => ({ ...t, review: templateReview(t) })));
 
+// --- allergy warning list (a draft until a pharmacist approves it, like the templates)
+
+const allergyListReview = () => templateReview(safety.ALLERGY_LIST);
+
+route('GET', '/api/allergy-groups', () => ({ ...safety.ALLERGY_LIST, groups: safety.ALLERGY_GROUPS, review: allergyListReview() }));
+
+route('POST', '/api/allergy-groups/review', (ctx) => {
+  const t = safety.ALLERGY_LIST;
+  if (!canReviewTemplates(ctx.user)) throw new HttpError(403, 'Only a pharmacist with a registration number on their account can approve the allergy list.');
+  if (ctx.body.hash !== t.hash) throw new HttpError(409, 'The allergy list has changed since you opened it. Reload the page and check it again.');
+  if (allergyListReview()) throw bad('This version of the allergy list is already approved.');
+  return tx(() => {
+    db.prepare('INSERT INTO template_reviews (template_id,content_hash,user_id,reviewer,reviewed_at) VALUES (?,?,?,?,?)')
+      .run(t.id, t.hash, ctx.user.id, `${ctx.user.full_name} (${ctx.user.licence_no})`, now());
+    audit(ctx.user, 'template.review', 'template', null, { template_id: t.id, name: t.name, content_hash: t.hash });
+    return { ok: true };
+  });
+});
+
+/** Preview the allergy warnings for a record being written (the server checks again on save). */
+route('POST', '/api/allergy-check', (ctx) => {
+  const p = db.prepare('SELECT allergies FROM patients WHERE id = ?').get(Number(ctx.body.patient_id));
+  const meds = (Array.isArray(ctx.body.medicines) ? ctx.body.medicines : []).slice(0, 40).map((m) => ({ name: str(m && m.name, 200) }));
+  return { alerts: safety.allergyAlerts([p ? p.allergies : '', str(ctx.body.allergy_check)], meds), list: allergyListReview() ? 'approved' : 'draft' };
+});
+
+// --- follow-ups
+
+route('GET', '/api/followups', () => {
+  const until = new Date(Date.now() + 7 * 864e5).toLocaleDateString('en-CA');
+  return db.prepare(
+    `SELECT e.id, e.ref, e.type, p.full_name AS patient_name, p.phone,
+            json_extract(e.content, '$.data.follow_up_date') AS due, json_extract(e.content, '$.data.follow_up') AS plan
+     FROM encounters e JOIN patients p ON p.id = e.patient_id LEFT JOIN followups_done f ON f.encounter_id = e.id
+     WHERE f.encounter_id IS NULL AND COALESCE(json_extract(e.content, '$.data.follow_up_date'), '') != ''
+       AND json_extract(e.content, '$.data.follow_up_date') <= ?
+     ORDER BY due, e.id LIMIT 100`
+  ).all(until);
+});
+
+route('POST', '/api/encounters/:id/followup-done', (ctx) => {
+  const id = Number(ctx.params.id);
+  const e = db.prepare('SELECT content FROM encounters WHERE id = ?').get(id);
+  if (!e) throw new HttpError(404, 'Record not found.');
+  if (!JSON.parse(e.content).data.follow_up_date) throw bad('This record has no follow-up date.');
+  if (db.prepare('SELECT 1 FROM followups_done WHERE encounter_id = ?').get(id)) throw bad('This follow-up is already done.');
+  const note = str(ctx.body.note, 2000);
+  if (!note) throw bad('Say briefly how the follow-up went.');
+  return tx(() => {
+    const text = 'Follow-up done: ' + note;
+    const info = db.prepare('INSERT INTO addenda (encounter_id,user_id,author,created_at,text) VALUES (?,?,?,?,?)').run(id, ctx.user.id, authorOf(ctx.user), now(), text);
+    const addendumId = Number(info.lastInsertRowid);
+    audit(ctx.user, 'addendum.create', 'encounter', id, { addendum_id: addendumId, text_hash: sha(text) });
+    db.prepare('INSERT INTO followups_done (encounter_id,addendum_id,user_id,done_at) VALUES (?,?,?,?)').run(id, addendumId, ctx.user.id, now());
+    audit(ctx.user, 'followup.done', 'encounter', id, { addendum_id: addendumId });
+    return { ok: true };
+  });
+});
+
 route('POST', '/api/templates/:tid/review', (ctx) => {
   const t = TEMPLATES.find((x) => x.id === ctx.params.tid);
   if (!t) throw new HttpError(404, 'Template not found.');
@@ -794,6 +881,7 @@ function encounterDetail(id) {
     sms: db.prepare(`SELECT ${SMS_COLUMNS} FROM sms_messages WHERE encounter_id = ? ORDER BY id`).all(id),
     audit: db.prepare("SELECT at, username, action, detail FROM audit_log WHERE entity = 'encounter' AND entity_id = ? ORDER BY id").all(id),
     timestamp: recordTimestamp(id),
+    followup_done: db.prepare('SELECT done_at, addendum_id FROM followups_done WHERE encounter_id = ?').get(id) || null,
     attachments: db.prepare(`SELECT ${ATTACHMENT_COLUMNS} FROM attachments WHERE encounter_id = ? ORDER BY id`).all(id),
   };
 }
