@@ -431,3 +431,47 @@ test('safety: allergy warning must be acknowledged, follow-ups, ADR report', asy
   assert.equal(rec.content.data.adr.suspect_medicine, 'Co-trimoxazole');
   assert.equal(rec.content.data.complaint, 'Suspected reaction to Co-trimoxazole: Widespread itchy rash');
 });
+
+test('money: price list, rejected claims need a reason, ageing and monthly report', async () => {
+  const admin = client();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  let r = await admin('PUT', '/api/settings', { service_fees: { 'Minor ailment consultation': '18.50', Referral: '' } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(JSON.parse(r.body.service_fees), { 'Minor ailment consultation': 18.5 });
+  assert.equal((await admin('PUT', '/api/settings', { service_fees: { Haircut: 5 } })).status, 400);
+
+  const pat = (await admin('POST', '/api/patients', { full_name: 'Money Patient', insurer: 'Ageing Assurance', insurance_no: 'AA-1' })).body;
+  const old = new Date(Date.now() - 45 * 864e5).toISOString();
+  const mk = async (fee, at) => (await admin('POST', '/api/encounters', { patient_id: pat.id, type: 'Minor ailment consultation', complaint: 'Cough', payer: 'Insurance', insurer: 'Ageing Assurance', fee_consult: fee, ...(at ? { encounter_at: at } : {}) })).body.id;
+  const recent = await mk(20);
+  const older = await mk(35, old);
+
+  // Rejecting needs a reason; resubmitting is a change of status, kept in the history.
+  assert.equal((await admin('PUT', `/api/encounters/${older}/claim`, { status: 'Rejected' })).status, 400);
+  assert.equal((await admin('PUT', `/api/encounters/${older}/claim`, { status: 'Rejected', note: 'Member number missing' })).status, 200);
+  const rejected = (await admin('GET', '/api/encounters?claim=Rejected')).body;
+  assert.deepEqual(rejected.map((x) => [x.id, x.claim_note]), [[older, 'Member number missing']]);
+
+  let age = (await admin('GET', '/api/reports/ageing')).body;
+  let row = age.payers.find((p) => p.name === 'Ageing Assurance');
+  assert.deepEqual([row.buckets, row.owed, row.rejected], [[20, 35, 0, 0], 55, 1]);
+
+  assert.equal((await admin('PUT', `/api/encounters/${older}/claim`, { status: 'Submitted', amount_paid: 0, note: 'Resubmitted: number added' })).status, 200);
+  assert.equal((await admin('PUT', `/api/encounters/${recent}/claim`, { status: 'Paid', amount_paid: 20 })).status, 200);
+  age = (await admin('GET', '/api/reports/ageing')).body;
+  row = age.payers.find((p) => p.name === 'Ageing Assurance');
+  assert.deepEqual([row.buckets, row.owed, row.rejected], [[0, 35, 0, 0], 35, 0]);
+  const hist = (await admin('GET', `/api/encounters/${older}`)).body.audit.filter((a) => a.action === 'claim.update').map((a) => JSON.parse(a.detail));
+  assert.deepEqual(hist.map((h) => `${h.previous_status} > ${h.status}: ${h.note}`), ['Not submitted > Rejected: Member number missing', 'Rejected > Submitted: Resubmitted: number added']);
+
+  // Monthly report: admin only; this month's numbers include the recent record.
+  const month = new Date().toLocaleDateString('en-CA').slice(0, 7);
+  const rep = (await admin('GET', '/api/reports/monthly?month=' + month)).body;
+  assert.ok(rep.visits >= 1, JSON.stringify(rep));
+  assert.equal(rep.by_payer.find((p) => p.name === 'Ageing Assurance').paid, 20);
+  assert.equal(rep.owed_now, age.total.owed);
+  assert.equal((await admin('GET', '/api/reports/monthly?month=2026-13')).status, 400);
+  const staff = client();
+  assert.equal((await staff('POST', '/api/login', { username: 'staff2', password: 'staffpass123' })).status, 200);
+  assert.equal((await staff('GET', '/api/reports/monthly')).status, 403);
+});

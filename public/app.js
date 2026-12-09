@@ -121,6 +121,7 @@ async function render() {
     else if (seg[0] === 'claim-sheet') await claimSheetView(view, seg[1], q);
     else if (seg[0] === 'evidence') await evidenceView(view, seg[1]);
     else if (seg[0] === 'adr') await adrView(view, seg[1]);
+    else if (seg[0] === 'report' && S.user.role === 'admin') await reportView(view, q);
     else if (seg[0] === 'settings') await settingsView(view);
     else view.innerHTML = '<p>Page not found.</p>';
   } catch (e) {
@@ -180,7 +181,7 @@ function setupView(app) {
 async function dashboardView(view) {
   const [st, recent, due] = await Promise.all([api('GET', '/api/stats'), api('GET', '/api/encounters'), api('GET', '/api/followups')]);
   view.innerHTML = `
-    <div class="row spread" style="margin-bottom:1rem"><h1 style="margin:0">Dashboard</h1><a class="btn primary big" href="#/new">+ New consultation record</a></div>
+    <div class="row spread" style="margin-bottom:1rem"><h1 style="margin:0">Dashboard</h1><div class="row">${S.user.role === 'admin' ? '<a class="btn" href="#/report">Monthly report</a>' : ''}<a class="btn primary big" href="#/new">+ New consultation record</a></div></div>
     <div class="stats">
       <div class="stat"><b>${st.today}</b><span>Recorded today</span></div>
       <div class="stat"><b>${st.month.c}</b><span>This month</span></div>
@@ -196,6 +197,52 @@ async function dashboardView(view) {
     if (!note) return;
     try { await api('POST', `/api/encounters/${b.dataset.fudone}/followup-done`, { note }); toast('Follow-up recorded.'); dashboardView(view); } catch (err) { fail(err); }
   }));
+}
+
+/** Each change of a claim's status, from the audit trail. */
+function claimHistory(audit) {
+  const rows = audit.filter((a) => a.action === 'claim.update').map((a) => ({ at: a.at, who: a.username, ...JSON.parse(a.detail) }));
+  if (!rows.length) return '';
+  return `<details style="margin-top:.6rem"><summary>Claim history (${rows.length} change${rows.length === 1 ? '' : 's'})</summary><div class="table-wrap"><table><thead><tr><th>When</th><th>Who</th><th>From</th><th>To</th><th class="num">Received</th><th>Note</th></tr></thead><tbody>
+    ${rows.map((h) => `<tr><td>${fmtDT(h.at)}</td><td>${esc(h.who)}</td><td>${esc(h.previous_status || '')}</td><td>${esc(h.status)}</td><td class="num">${money(h.amount_paid)}</td><td>${esc(h.note || '')}</td></tr>`).join('')}</tbody></table></div></details>`;
+}
+
+/** Claims page: rejected claims to fix and resubmit, and money owed by age. */
+async function moneyCards(view) {
+  const [rejected, age] = await Promise.all([api('GET', '/api/encounters?claim=Rejected'), api('GET', '/api/reports/ageing')]);
+  $('#rejected').innerHTML = `<h2>Rejected claims (${rejected.length})</h2>${rejected.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Ref</th><th>Patient</th><th>Insurer / scheme</th><th class="num">Total</th><th>Reason</th><th></th></tr></thead><tbody>
+    ${rejected.map((r) => `<tr><td>${fmtD(r.encounter_at)}</td><td><a href="#/record/${r.id}">${esc(r.ref)}</a></td><td>${esc(r.patient_name)}</td><td>${esc(r.insurer || '')}</td><td class="num">${money(r.total)}</td><td>${esc(r.claim_note || '')}</td>
+      <td><button type="button" data-resubmit="${r.id}">Resubmit</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="small muted">None. When an insurer turns a claim down, set its status to Rejected and write the reason; it is listed here until it is resubmitted.</p>'}`;
+  const B = age.buckets;
+  $('#ageing').innerHTML = `<h2>Money owed on claims, by age</h2><p class="small muted">Unpaid claims (not submitted, submitted, part paid or rejected), counted from the date of the service.</p>
+    ${age.payers.length ? `<div class="table-wrap"><table><thead><tr><th>Insurer / scheme</th>${B.map((b) => `<th class="num">${esc(b)}</th>`).join('')}<th class="num">Total owed</th><th class="num">Claims</th></tr></thead><tbody>
+    ${age.payers.map((p) => `<tr><td>${esc(p.name)}${p.rejected ? ` <span class="badge bad">${p.rejected} rejected</span>` : ''}</td>${p.buckets.map((v, i) => `<td class="num${i === 3 && v ? ' bad-text' : ''}">${v ? money(v) : '–'}</td>`).join('')}<td class="num"><b>${money(p.owed)}</b></td><td class="num">${p.count}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><td>All</td>${age.total.buckets.map((v) => `<td class="num">${money(v)}</td>`).join('')}<td class="num">${money(age.total.owed)}</td><td class="num">${age.total.count}</td></tr></tfoot></table></div>` : '<p class="small muted">Nothing is owed on claims.</p>'}`;
+  $$('[data-resubmit]').forEach((b) => (b.onclick = async () => {
+    const note = prompt('What was corrected before resubmitting?');
+    if (!note) return;
+    try { await api('PUT', `/api/encounters/${b.dataset.resubmit}/claim`, { status: 'Submitted', amount_paid: 0, note: 'Resubmitted: ' + note }); toast('Claim resubmitted.'); moneyCards(view); } catch (err) { fail(err); }
+  }));
+}
+
+/** The owner's one-page monthly report: key numbers, then tables by payer and by pharmacist. */
+async function reportView(view, q) {
+  const month = q.get('month') || new Date().toLocaleDateString('en-CA').slice(0, 7);
+  const r = await api('GET', '/api/reports/monthly?month=' + month);
+  const title = new Date(month + '-01T12:00:00').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+  const kpi = (n, label) => `<div class="stat"><b>${n}</b><span>${label}</span></div>`;
+  view.innerHTML = `<div class="row spread no-print" style="margin-bottom:1rem"><label class="f" style="max-width:14rem"><span>Month</span><input type="month" id="month" value="${month}"></label><button class="primary" id="print">Print</button></div>
+    <div class="card monthly"><h1 style="margin:0">${esc(S.settings.pharmacy_name)}: ${esc(title)}</h1>
+      <p class="small muted">Monthly report, prepared ${fmtDT(r.generated_at)} by ${esc(S.user.full_name)}.</p>
+      <div class="stats">${kpi(r.visits, 'Consultations')}${kpi(money(r.value), 'Value of services')}${kpi(money(r.cash), 'Paid in cash')}${kpi(money(r.owed_now), 'Owed on claims today (all months)')}${kpi(r.referrals, 'Referrals')}</div>
+      <h3>By insurer / scheme (services this month)</h3>${r.by_payer.length ? `<div class="table-wrap"><table><thead><tr><th>Insurer / scheme</th><th class="num">Visits</th><th class="num">Claimed</th><th class="num">Received</th><th class="num">Still owed</th><th class="num">Rejected</th></tr></thead><tbody>
+        ${r.by_payer.map((p) => `<tr><td>${esc(p.name)}</td><td class="num">${p.visits}</td><td class="num">${money(p.claimed)}</td><td class="num">${money(p.paid)}</td><td class="num">${money(p.owed)}</td><td class="num">${p.rejected || '–'}</td></tr>`).join('')}</tbody></table></div>` : '<p class="small muted">No insurance or company scheme visits this month.</p>'}
+      <h3>By pharmacist</h3>${r.by_pharmacist.length ? `<div class="table-wrap"><table><thead><tr><th>Pharmacist</th><th class="num">Consultations</th><th class="num">Value</th></tr></thead><tbody>
+        ${r.by_pharmacist.map((p) => `<tr><td>${esc(p.name)}</td><td class="num">${p.visits}</td><td class="num">${money(p.value)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="small muted">No consultations this month.</p>'}
+      <h3>By type of consultation</h3>${r.by_type.length ? r.by_type.map((t) => `<span class="badge">${esc(t.type)}: ${t.visits}</span>`).join(' ') : ''}
+    </div>`;
+  $('#month').onchange = () => (location.hash = '#/report?month=' + $('#month').value);
+  $('#print').onclick = () => window.print();
 }
 
 /** Follow-ups grouped Overdue / Today / This week, each with a Done button. */
@@ -402,7 +449,10 @@ async function newRecordView(view, q) {
   $('#addmed').onclick = addMed;
   addMed();
 
+  const fees = (() => { try { return JSON.parse(S.settings.service_fees || '{}'); } catch { return {}; } })();
+  rec.fee_consult.addEventListener('input', () => (rec.fee_consult.dataset.typed = '1'));
   rec.type.onchange = () => {
+    if (fees[rec.type.value] !== undefined && !rec.fee_consult.dataset.typed) { rec.fee_consult.value = fees[rec.type.value]; rec.fee_consult.dispatchEvent(new Event('change', { bubbles: true })); }
     if (rec.type.value === 'Prescription intervention') $('#rxbox').open = true;
     $('#adrbox').hidden = rec.type.value !== S.lists.adr.type;
     if (!$('#adrbox').hidden) $('#adrbox').open = true;
@@ -691,8 +741,8 @@ async function recordView(view, id) {
     <form class="card no-print" id="claim"><h2>Payment / claim</h2><div class="grid">
       ${f('Status', 'status', { options: S.lists.claimStatuses, value: r.claim.status })}
       ${f('Amount received', 'amount_paid', { type: 'number', value: r.claim.amount_paid })}
-      ${f('Note', 'note', { value: r.claim.note, placeholder: 'Claim batch number, rejection reason…' })}
-    </div><div class="row" style="margin-top:.8rem"><button>Update</button><span class="small muted">Last updated ${fmtDT(r.claim.updated_at)}</span></div></form>
+      ${f('Note', 'note', { value: r.claim.note, placeholder: 'Claim batch number, rejection reason…', hint: 'Needed when a claim is rejected: write the reason.' })}
+    </div>${claimHistory(r.audit)}<div class="row" style="margin-top:.8rem"><button>Update</button><span class="small muted">Last updated ${fmtDT(r.claim.updated_at)}</span></div></form>
 
     <details class="no-print"><summary>Audit trail for this record</summary><table><thead><tr><th>When</th><th>Who</th><th>What</th><th>Detail</th></tr></thead><tbody>
       ${r.audit.map((a) => `<tr><td>${fmtDT(a.at)}</td><td>${esc(a.username)}</td><td>${esc(a.action)}</td><td class="hash">${esc(a.detail)}</td></tr>`).join('')}</tbody></table></details>`;
@@ -706,7 +756,9 @@ async function recordView(view, id) {
   };
   $('#claim').onsubmit = async (e) => {
     e.preventDefault();
-    try { await api('PUT', `/api/encounters/${id}/claim`, readForm(e.target)); toast('Claim updated.'); recordView(view, id); } catch (err) { fail(err); }
+    const body = readForm(e.target);
+    if (body.status === 'Rejected' && r.claim.status !== 'Rejected' && body.note === (r.claim.note || '')) body.note = prompt('Why was the claim rejected?') || '';
+    try { await api('PUT', `/api/encounters/${id}/claim`, body); toast('Claim updated.'); recordView(view, id); } catch (err) { fail(err); }
   };
   $('#attach').onsubmit = async (e) => {
     e.preventDefault();
@@ -815,7 +867,10 @@ async function claimsView(view) {
       ${f('Claim status', 'claim', { options: ['', ...S.lists.claimStatuses] })}
       ${f('Search', 'q', { placeholder: 'Patient, insurer, member no.…' })}
     </div><div class="row" style="margin-top:.8rem"><a class="btn primary" id="csv" href="#">Download for claim submission (CSV / Excel)</a><button type="button" id="print">Print statement</button></div></form>
-    <div class="card" id="list"></div>`;
+    <div class="card" id="list"></div>
+    <div class="card" id="rejected"></div>
+    <div class="card" id="ageing"></div>`;
+  moneyCards(view);
   const params = () => new URLSearchParams(readForm($('#filters')));
   const load = async () => {
     const rows = await api('GET', '/api/encounters?' + params());
@@ -835,6 +890,10 @@ async function claimsView(view) {
       const body = { status: sel.value };
       if (sel.value === 'Paid') body.amount_paid = Number(sel.dataset.total);
       if (sel.value === 'Not submitted' || sel.value === 'Submitted' || sel.value === 'Rejected') body.amount_paid = 0;
+      if (sel.value === 'Rejected') {
+        body.note = prompt('Why was the claim rejected?');
+        if (!body.note) return load();
+      }
       if (sel.value === 'Part paid') {
         const amt = prompt('Amount received so far:');
         if (amt === null || isNaN(Number(amt))) return load();
@@ -905,6 +964,7 @@ async function settingsView(view) {
   const smsLog = await api('GET', '/api/sms');
   const seals = await api('GET', '/api/seals');
   const allergy = await api('GET', '/api/allergy-groups');
+  const feeList = (() => { try { return JSON.parse(S.settings.service_fees || '{}'); } catch { return {}; } })();
   const roleName = { admin: 'Administrator', pharmacist: 'Pharmacist', staff: 'Pharmacy staff' };
   view.innerHTML = `<h1>Settings</h1>
     <div class="card"><h2>Check that records are intact</h2>
@@ -945,6 +1005,10 @@ async function settingsView(view) {
       ${f('Country calling code for SMS', 'sms_country_code', { value: s.sms_country_code || '233', hint: 'e.g. 233 for Ghana. Turns 024… into +23324…' })}
       ${f('Currency', 'currency', { value: s.currency })}${f('Default consultation fee', 'default_fee', { type: 'number', value: s.default_fee })}
       </div><div class="row" style="margin-top:.8rem"><button class="primary">Save</button></div></form>
+    <form class="card" id="fees"><h2>Price list</h2>
+      <p class="small muted">The consultation fee filled in when a type of record is chosen. It can still be changed on each record. Leave a type blank to use the default fee.</p>
+      <div class="grid">${S.lists.types.map((t) => `<label class="f"><span>${esc(t)}</span><input type="number" min="0" step="0.01" data-fee="${esc(t)}" value="${feeList[t] ?? ''}"></label>`).join('')}</div>
+      <div class="row" style="margin-top:.8rem"><button class="primary">Save prices</button></div></form>
     <div class="card"><h2>Insurers and company schemes</h2>
       <p class="small muted">Each one gets its own claim file: you choose its columns, their order and their headings to match its claim form. Records are matched to it by the insurer / scheme name typed on them, so add any other spellings staff use.</p>
       ${S.payerData?.payers.length ? `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Kind</th><th>Columns</th><th></th></tr></thead><tbody>
@@ -1017,6 +1081,11 @@ async function settingsView(view) {
     try { await api('POST', '/api/me/password', readForm(e.target)); e.target.reset(); toast('Password changed.'); } catch (err) { fail(err); }
   };
   if (!admin) return;
+  if ($('#fees')) $('#fees').onsubmit = async (e) => {
+    e.preventDefault();
+    const service_fees = Object.fromEntries($$('[data-fee]').map((i) => [i.dataset.fee, i.value]));
+    try { S.settings = await api('PUT', '/api/settings', { service_fees }); toast('Prices saved.'); } catch (err) { fail(err); }
+  };
   $('#pharm').onsubmit = async (e) => {
     e.preventDefault();
     try { S.settings = await api('PUT', '/api/settings', readForm(e.target)); toast('Saved.'); render(); } catch (err) { fail(err); }

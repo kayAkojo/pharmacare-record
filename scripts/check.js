@@ -274,6 +274,23 @@ async function day() {
     return '1 claim, GHS 30.00';
   });
 
+  await step('money: rejected claim, money owed by age, monthly report', async () => {
+    const list = (await api('GET', '/api/encounters?payer=Insurance', null, cookie)).out;
+    await api('PUT', `/api/encounters/${list[0].id}/claim`, { status: 'Rejected', note: 'Member number missing' }, cookie);
+    await go('#/claims');
+    await waitFor(`document.querySelector('[data-resubmit]') && document.querySelector('#ageing table')`, 'rejected claims and the ageing table');
+    const text = await js(`return document.querySelector('#rejected').innerText + document.querySelector('#ageing').innerText;`);
+    if (!text.includes('Member number missing') || !/0–30 days/i.test(text)) throw new Error('The rejected claim or the age bands are missing.');
+    await js(`document.querySelector('#rejected').scrollIntoView(); return 1;`);
+    await shot('05a-claims-rejected-ageing');
+    await go('#/report');
+    await waitFor(`document.querySelector('.monthly .stats')`, 'the monthly report');
+    const rep = await js(`return document.querySelector('.monthly').innerText;`);
+    if (!/Consultations/i.test(rep) || !/By pharmacist/i.test(rep)) throw new Error('The monthly report is missing parts.');
+    await shot('05b-monthly-report');
+    return 'GHS figures shown';
+  });
+
   await step('integrity check', async () => {
     await go('#/settings');
     await js(`document.querySelector('#verify').click(); return 1;`);

@@ -17,6 +17,7 @@ const claimsLib = require('./lib/claims.js');
 const tsa = require('./lib/timestamp.js');
 const files = require('./lib/files.js');
 const safety = require('./lib/safety.js');
+const reports = require('./lib/reports.js');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -302,10 +303,10 @@ function getSettings() {
   for (const r of db.prepare('SELECT key, value FROM settings').all()) out[r.key] = r.value;
   return out;
 }
-const SETTING_KEYS = ['pharmacy_name', 'pharmacy_address', 'pharmacy_phone', 'pharmacy_licence', 'currency', 'default_fee', 'sms_country_code'];
+const SETTING_KEYS = ['pharmacy_name', 'pharmacy_address', 'pharmacy_phone', 'pharmacy_licence', 'currency', 'default_fee', 'sms_country_code', 'service_fees'];
 function saveSettings(body) {
   const up = db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
-  for (const k of SETTING_KEYS) if (body[k] !== undefined) up.run(k, str(body[k], 300));
+  for (const k of SETTING_KEYS) if (body[k] !== undefined) up.run(k, str(body[k], k === 'service_fees' ? 4000 : 300));
 }
 
 const templateReview = (t) =>
@@ -569,7 +570,7 @@ function listEncounters(q, limit = 500) {
   return db.prepare(
     `SELECT e.id, e.ref, e.encounter_at, e.recorded_at, e.type, e.payer, e.total, e.content,
             p.full_name AS patient_name, e.patient_id,
-            c.status AS claim_status, c.amount_paid
+            c.status AS claim_status, c.amount_paid, c.note AS claim_note
      FROM encounters e
      JOIN patients p ON p.id = e.patient_id
      LEFT JOIN claims c ON c.encounter_id = e.id
@@ -931,6 +932,7 @@ route('PUT', '/api/encounters/:id/claim', (ctx) => {
   if (!CLAIM_STATUSES.includes(status)) throw bad('Unknown claim status.');
   const paid = ctx.body.amount_paid === undefined ? before.amount_paid : num(ctx.body.amount_paid);
   const note = ctx.body.note === undefined ? before.note : str(ctx.body.note, 500);
+  if (status === 'Rejected' && before.status !== 'Rejected' && !str(ctx.body.note, 500)) throw bad('Write the reason the claim was rejected.');
   return tx(() => {
     db.prepare('UPDATE claims SET status=?, amount_paid=?, note=?, updated_at=?, updated_by=? WHERE encounter_id=?')
       .run(status, paid, note, now(), ctx.user.id, id);
@@ -1168,6 +1170,44 @@ route('GET', '/api/seals/:id/receipt', (ctx) => {
   ctx.res.end(Buffer.from(t.token));
 });
 
+// --- money reports
+
+const localYmd = (iso) => new Date(iso).toLocaleDateString('en-CA');
+/** The payer a claimed record belongs to: a set-up payer's name, else the insurer as typed. */
+function payerNamer() {
+  const payers = db.prepare('SELECT * FROM payers').all().map(payerRow);
+  return (insurer) => (payers.find((p) => claimsLib.matchesPayer(p, insurer)) || {}).name || String(insurer || '').trim() || '(no insurer named)';
+}
+
+function claimRows(whereSql = '', args = []) {
+  const nameOf = payerNamer();
+  return db.prepare(
+    `SELECT e.id, e.encounter_at, e.total, e.payer, e.type, e.content, c.status, c.amount_paid
+     FROM encounters e LEFT JOIN claims c ON c.encounter_id = e.id ${whereSql}`
+  ).all(...args).map((r) => {
+    const content = JSON.parse(r.content);
+    return {
+      id: r.id, service_day: localYmd(r.encounter_at), total: r.total, amount_paid: r.amount_paid || 0, status: r.status, claim_status: r.status,
+      payer: r.payer, type: r.type, payer_name: CLAIM_PAYERS.includes(r.payer) ? nameOf(content.data.insurer) : r.payer,
+      pharmacist: content.recorded_by.full_name, referred: !!content.data.referred,
+    };
+  });
+}
+const ageingNow = () => reports.ageing(claimRows(`WHERE e.payer IN ('Insurance','Company scheme')`), localYmd(now()));
+
+route('GET', '/api/reports/ageing', () => ageingNow());
+
+route('GET', '/api/reports/monthly', (ctx) => {
+  const month = ctx.query.get('month') || localYmd(now()).slice(0, 7);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw bad('Choose a month.');
+  const [y, m] = month.split('-').map(Number);
+  const from = new Date(y, m - 1, 1).toISOString();
+  const to = new Date(y, m, 1).toISOString();
+  const rows = claimRows('WHERE e.encounter_at >= ? AND e.encounter_at < ?', [from, to]);
+  audit(ctx.user, 'report.monthly', '', null, { month });
+  return { month, ...reports.monthly(rows, ageingNow().total.owed), generated_at: now() };
+}, { admin: true });
+
 // --- administration
 route('GET', '/api/verify', () => verifyIntegrity());
 
@@ -1177,6 +1217,9 @@ route('PUT', '/api/settings', (ctx) => {
     throw bad('The country calling code should be 1 to 4 digits, e.g. 233.');
   }
   if (ctx.body.sms_country_code !== undefined) ctx.body.sms_country_code = str(ctx.body.sms_country_code).replace(/^\+/, '');
+  if (ctx.body.service_fees !== undefined) {
+    try { ctx.body.service_fees = JSON.stringify(reports.cleanFees(ctx.body.service_fees, TYPES)); } catch (e) { throw bad(e.message); }
+  }
   tx(() => {
     saveSettings(ctx.body);
     audit(ctx.user, 'settings.update', '', null, getSettings());
