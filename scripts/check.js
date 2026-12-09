@@ -1,0 +1,246 @@
+'use strict';
+// Browser check: runs a pharmacist's day in a real browser (Microsoft Edge, already on Windows)
+// against a throwaway copy of the app, and saves a screenshot of each step in .shots/.
+// No extra installs: it talks to Edge directly over its built-in remote-control connection.
+//
+//   npm run check            (or: node scripts/check.js)
+//
+// Exits with code 1 and a plain message (plus a screenshot) if any step fails.
+
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const ROOT = path.join(__dirname, '..');
+const SHOTS = path.join(ROOT, '.shots');
+const EDGE = [
+  process.env.EDGE_PATH,
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+].find((p) => p && fs.existsSync(p));
+const PORT = 3300 + Math.floor(Math.random() * 500);
+const CDP_PORT = PORT + 1000;
+const BASE = `http://127.0.0.1:${PORT}`;
+const USER = { username: 'checker', password: crypto.randomBytes(9).toString('base64url') };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const results = [];
+let server, edge, ws, dataDir, edgeDir;
+
+// ------------------------------------------------------------ the browser connection
+
+let msgId = 0;
+const pending = new Map();
+function cdp(method, params = {}) {
+  const id = ++msgId;
+  ws.send(JSON.stringify({ id, method, params }));
+  return new Promise((resolve, reject) => pending.set(id, { resolve, reject, method }));
+}
+
+async function js(expr) {
+  const r = await cdp('Runtime.evaluate', { expression: `(async () => { ${expr} })()`, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description?.split('\n')[0] || r.exceptionDetails.text);
+  return r.result.value;
+}
+
+async function waitFor(cond, what, ms = 8000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    try { if (await js(`return !!(${cond});`)) return; } catch { /* page still loading */ }
+    await sleep(150);
+  }
+  throw new Error(`Timed out waiting for ${what}.`);
+}
+
+async function shot(name) {
+  const r = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+  fs.writeFileSync(path.join(SHOTS, name + '.png'), Buffer.from(r.data, 'base64'));
+}
+
+async function go(hash) {
+  await js(`location.hash = ${JSON.stringify(hash)}; return 1;`);
+  await sleep(200);
+  await waitFor(`document.querySelector('#view') && !document.querySelector('#view .loading')`, `page ${hash}`);
+}
+
+async function step(name, fn) {
+  const t = Date.now();
+  try {
+    const note = await fn();
+    results.push({ name, ok: true, note: note || '', ms: Date.now() - t });
+    console.log(`  PASS  ${name}${note ? ' — ' + note : ''}`);
+  } catch (e) {
+    results.push({ name, ok: false, note: e.message });
+    console.log(`  FAIL  ${name} — ${e.message}`);
+    try { await shot('FAILED-' + name.replace(/[^a-z0-9]+/gi, '-').toLowerCase()); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+// ------------------------------------------------------------ start and stop
+
+async function api(method, url, body, cookie) {
+  const res = await fetch(BASE + url, {
+    method, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(cookie ? { cookie } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const out = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`${method} ${url}: ${out?.error || res.status}`);
+  return { out, cookie: (res.headers.get('set-cookie') || '').split(';')[0] };
+}
+
+async function start() {
+  if (!EDGE) throw new Error('Microsoft Edge was not found. Set EDGE_PATH to msedge.exe.');
+  fs.mkdirSync(SHOTS, { recursive: true });
+  for (const f of fs.readdirSync(SHOTS)) if (f.endsWith('.png')) fs.rmSync(path.join(SHOTS, f));
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcr-check-'));
+  edgeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcr-edge-'));
+
+  server = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
+    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR: dataDir }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let errors = '';
+  server.stderr.on('data', (d) => (errors += d));
+  await new Promise((resolve, reject) => {
+    server.stdout.on('data', (d) => String(d).includes('running') && resolve());
+    server.on('exit', () => reject(new Error('The app stopped while starting: ' + errors.trim())));
+  });
+
+  edge = spawn(EDGE, ['--headless=new', `--remote-debugging-port=${CDP_PORT}`, `--user-data-dir=${edgeDir}`,
+    '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--window-size=1280,900', 'about:blank'], { stdio: 'ignore' });
+  let target;
+  for (let i = 0; i < 60 && !target; i++) {
+    await sleep(250);
+    try { target = (await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json()).find((t) => t.type === 'page'); } catch { /* not up yet */ }
+  }
+  if (!target) throw new Error('Edge did not start in time.');
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('Could not connect to Edge.')); });
+  ws.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    const p = pending.get(msg.id);
+    if (!p) return;
+    pending.delete(msg.id);
+    if (msg.error) p.reject(new Error(`${p.method}: ${msg.error.message}`));
+    else p.resolve(msg.result);
+  };
+  await cdp('Page.enable');
+  await cdp('Runtime.enable');
+}
+
+async function stop() {
+  try { ws?.close(); } catch { /* ignore */ }
+  try { edge?.kill(); } catch { /* ignore */ }
+  if (server) { const gone = new Promise((r) => server.once('exit', r)); server.kill(); await gone; }
+  await sleep(500);
+  for (const d of [dataDir, edgeDir]) try { if (d) fs.rmSync(d, { recursive: true, force: true }); } catch { /* Windows may hold files briefly */ }
+}
+
+const setWidth = (width, mobile = false) => cdp('Emulation.setDeviceMetricsOverride', { width, height: mobile ? 812 : 900, deviceScaleFactor: 1, mobile });
+const noSideways = () => js('return document.documentElement.scrollWidth <= innerWidth + 1;');
+
+// ------------------------------------------------------------ the day
+
+async function day() {
+  let cookie;
+  await step('first-run setup and sample payer', async () => {
+    await api('POST', '/api/setup', {
+      pharmacy_name: 'Check Pharmacy', pharmacy_address: '1 Test Road', pharmacy_phone: '030 000 0000', pharmacy_licence: 'CHK-1',
+      currency: 'GHS', default_fee: '20', full_name: 'Check Pharmacist', licence_no: 'CHK-PA-1', ...USER,
+    });
+    cookie = (await api('POST', '/api/login', USER)).cookie;
+    await api('POST', '/api/payers', { name: 'Check Health', kind: 'insurer', aliases: ['CHK'] }, cookie);
+    await api('POST', '/api/patients', { full_name: 'Efua Check', dob: '1990-05-01', sex: 'Female', phone: '024 000 0999', insurer: 'Check Health', insurance_no: 'CH-1' }, cookie);
+  });
+
+  await step('sign in through the form', async () => {
+    await setWidth(1280);
+    await cdp('Page.navigate', { url: BASE + '/' });
+    await waitFor(`document.querySelector('#login')`, 'the sign-in form');
+    await js(`const f = document.querySelector('#login'); f.username.value = ${JSON.stringify(USER.username)}; f.password.value = ${JSON.stringify(USER.password)}; f.requestSubmit(); return 1;`);
+    await waitFor(`document.querySelector('nav') && !document.querySelector('#view .loading')`, 'the dashboard');
+    await shot('01-dashboard');
+  });
+
+  let recordId;
+  await step('new record with a template, danger signs and SMS', async () => {
+    await go('#/new');
+    await js(`const q = document.querySelector('#pq'); q.value = 'Efua'; q.dispatchEvent(new Event('input', { bubbles: true })); return 1;`);
+    await waitFor(`document.querySelector('#presults button')`, 'the patient search result');
+    await js(`document.querySelector('#presults button').click(); return 1;`);
+    await waitFor(`document.querySelector('#rec') && document.querySelector('#rec').sms_consent.checked`, 'the SMS box to tick itself');
+    await js(`[...document.querySelectorAll('#chips .chip')].find((b) => /urin/i.test(b.textContent)).click(); return 1;`);
+    await waitFor(`document.querySelector('#dangerbox [data-r="absent"]')`, 'the danger-sign checklist');
+    await js(`for (const b of document.querySelectorAll('#dangerbox [data-r="absent"]')) b.click(); return 1;`);
+    await js(`const r = document.querySelector('#rec');
+      r.complaint.value = 'Burning when passing urine'; r.assessment.value = 'Uncomplicated lower UTI';
+      r.fee_consult.value = '30'; r.fee_consult.dispatchEvent(new Event('input', { bubbles: true }));
+      r.payer.value = 'Insurance'; r.insurer.value = 'Check Health'; r.insurance_no.value = 'CH-1';
+      r.consent.checked = true; return 1;`);
+    await shot('02-new-record');
+    await js(`window.confirm = () => true; document.querySelector('#rec').requestSubmit(); return 1;`);
+    await waitFor(`/^#\\/record\\/\\d+$/.test(location.hash) && document.querySelector('#view h3')`, 'the saved record');
+    recordId = await js(`return location.hash.split('/')[2];`);
+    const text = await js(`return document.querySelector('#view').innerText;`);
+    for (const want of ['Test mode: recorded, not actually sent', 'Your record ref is PCR-', 'Uncomplicated lower UTI']) {
+      if (!text.includes(want)) throw new Error(`The saved record does not show "${want}".`);
+    }
+    await shot('03-record');
+    return `record ${recordId}`;
+  });
+
+  await step('claim file for the insurer', async () => {
+    await go('#/claims');
+    const href = await js(`const f = document.querySelector('#pclaim'); f.from.value = ''; f.dispatchEvent(new Event('input', { bubbles: true })); return document.querySelector('#psheet').getAttribute('href');`);
+    await shot('04-claims');
+    await go(href);
+    await waitFor(`document.querySelector('.claimsheet')`, 'the claim sheet');
+    const rows = await js(`return document.querySelectorAll('.claimsheet tbody tr').length;`);
+    const total = await js(`return document.querySelector('.claimsheet tfoot').innerText;`);
+    if (rows !== 1 || !total.includes('30.00')) throw new Error(`Expected 1 claim of GHS 30.00, saw ${rows} rows and "${total.replace(/\s+/g, ' ')}".`);
+    await shot('05-claim-sheet');
+    return '1 claim, GHS 30.00';
+  });
+
+  await step('integrity check', async () => {
+    await go('#/settings');
+    await js(`document.querySelector('#verify').click(); return 1;`);
+    await waitFor(`document.querySelector('#vresult .note')`, 'the integrity result');
+    const ok = await js(`return !!document.querySelector('#vresult .note.ok');`);
+    await shot('06-integrity');
+    if (!ok) throw new Error('The integrity check reported problems.');
+  });
+
+  await step('phone size: no sideways scrolling', async () => {
+    await setWidth(375, true);
+    const bad = [];
+    for (const h of ['#/', '#/new', `#/record/${recordId}`, '#/claims', '#/settings']) {
+      await go(h);
+      if (!(await noSideways())) bad.push(h);
+    }
+    await go(`#/record/${recordId}`);
+    await shot('07-phone-record');
+    await setWidth(1280);
+    if (bad.length) throw new Error('These pages scroll sideways on a phone: ' + bad.join(', '));
+    return '5 pages';
+  });
+}
+
+(async () => {
+  console.log('PharmaCare Record: browser check');
+  let failed = false;
+  try {
+    await start();
+    await day();
+  } catch (e) {
+    failed = true;
+    if (!results.some((r) => !r.ok)) console.log('  FAIL  ' + e.message);
+  } finally {
+    await stop();
+  }
+  const passed = results.filter((r) => r.ok).length;
+  console.log(`\n${passed} of ${results.length} steps passed${failed ? '. Screenshots, including the failure, are in .shots/' : '. Screenshots are in .shots/'}`);
+  process.exit(failed ? 1 : 0);
+})();
