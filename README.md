@@ -20,6 +20,17 @@ evidence and to claim payment.
 - **Claims** — filter by date / payer / status, track submitted–paid–rejected,
   print a statement, download a CSV that opens in Excel.
 - **Printable record** — any record prints (or saves to PDF) with signature lines.
+- **Evidence** — a daily outside timestamp of the audit seal, attachments and an
+  optional on-screen patient signature, and a court-style evidence bundle per record.
+- **Safety** — follow-up dates with a dashboard list, allergy warnings before saving,
+  and a suspected adverse drug reaction report (clinical lists are DRAFT until a
+  pharmacist approves them in Settings).
+- **Money** — a price list, rejected claims with reasons and resubmission, money
+  owed by age, and a one-page monthly report for the owner.
+- **Privacy and security** — two-step sign-in for administrators, sign-out after
+  30 idle minutes (unsaved typing is kept), a patient's copy, and an access log.
+- **Backups** — a daily copy into a folder you choose (e.g. a USB drive), each one
+  test-restored at once; the dashboard warns if backups stop.
 
 ## Condition templates
 
