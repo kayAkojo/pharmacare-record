@@ -335,6 +335,29 @@ async function day() {
     await shot('06d-two-step-setup');
   });
 
+  await step('backups: dashboard warning, choose a folder, back up now', async () => {
+    await go('#/');
+    await waitFor(`document.querySelector('#view .note')`, 'the dashboard notes');
+    const warn = await js(`return document.querySelector('#view').innerText;`);
+    if (!/Automatic backups are off/.test(warn)) throw new Error('The dashboard does not warn that backups are off.');
+    const usb = path.join(dataDir, 'usb-drive');
+    fs.mkdirSync(usb);
+    await go('#/settings');
+    await waitFor(`document.querySelector('#bkform')`, 'the backup card');
+    await js(`const f = document.querySelector('#bkform'); f.backup_dir.value = ${JSON.stringify(usb)}; f.requestSubmit(); return 1;`);
+    await waitFor(`document.querySelector('#bknow')`, 'the Back up now button');
+    await js(`document.querySelector('#bknow').click(); return 1;`);
+    await waitFor(`/Working/.test(document.querySelector('#backups').innerText)`, 'a good backup');
+    await js(`document.querySelector('#backups').scrollIntoView(); return 1;`);
+    await shot('06e-backups');
+    const files = fs.readdirSync(usb);
+    if (files.length !== 1 || !/^pharmacare-backup-\d{4}-\d{2}-\d{2}\.db$/.test(files[0])) throw new Error('The backup file is missing: ' + files.join(', '));
+    await go('#/');
+    await waitFor(`document.querySelector('#view .stats')`, 'the dashboard');
+    if (await js(`return /Automatic backups are off|backup failed/i.test(document.querySelector('#view').innerText);`)) throw new Error('The warning is still shown after a good backup.');
+    return files[0];
+  });
+
   await step('integrity check', async () => {
     await go('#/settings');
     await js(`document.querySelector('#verify').click(); return 1;`);

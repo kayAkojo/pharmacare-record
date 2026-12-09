@@ -19,6 +19,7 @@ const files = require('./lib/files.js');
 const safety = require('./lib/safety.js');
 const reports = require('./lib/reports.js');
 const totp = require('./lib/totp.js');
+const backup = require('./lib/backup.js');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -52,6 +53,18 @@ CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
+);
+
+-- Each automatic or manual backup attempt, kept for the dashboard warning.
+CREATE TABLE IF NOT EXISTS backups (
+  id INTEGER PRIMARY KEY,
+  at TEXT NOT NULL,
+  day TEXT NOT NULL,
+  file TEXT NOT NULL DEFAULT '',
+  size INTEGER NOT NULL DEFAULT 0,
+  ok INTEGER NOT NULL,
+  error TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '{}'
 );
 
 -- Two-step sign-in (administrators). enabled_at is empty while being set up.
@@ -313,10 +326,10 @@ function getSettings() {
   for (const r of db.prepare('SELECT key, value FROM settings').all()) out[r.key] = r.value;
   return out;
 }
-const SETTING_KEYS = ['pharmacy_name', 'pharmacy_address', 'pharmacy_phone', 'pharmacy_licence', 'currency', 'default_fee', 'sms_country_code', 'service_fees', 'idle_minutes'];
+const SETTING_KEYS = ['pharmacy_name', 'pharmacy_address', 'pharmacy_phone', 'pharmacy_licence', 'currency', 'default_fee', 'sms_country_code', 'service_fees', 'idle_minutes', 'backup_dir'];
 function saveSettings(body) {
   const up = db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
-  for (const k of SETTING_KEYS) if (body[k] !== undefined) up.run(k, str(body[k], k === 'service_fees' ? 4000 : 300));
+  for (const k of SETTING_KEYS) if (body[k] !== undefined) up.run(k, str(body[k], k === 'service_fees' ? 4000 : k === 'backup_dir' ? 500 : 300));
 }
 
 const templateReview = (t) =>
@@ -756,6 +769,9 @@ function codeError(secret, code, reused) {
 }
 
 route('POST', '/api/ping', () => ({ ok: true }));
+
+// For the desktop shortcut and hosting checks: is this our app, and is it up?
+route('GET', '/api/health', () => ({ ok: true, app: 'pharmacare-record' }), { open: true });
 
 // --- two-step sign-in (administrators only)
 
@@ -1341,6 +1357,11 @@ route('PUT', '/api/settings', (ctx) => {
     throw bad('The country calling code should be 1 to 4 digits, e.g. 233.');
   }
   if (ctx.body.sms_country_code !== undefined) ctx.body.sms_country_code = str(ctx.body.sms_country_code).replace(/^\+/, '');
+  if (ctx.body.backup_dir !== undefined) {
+    ctx.body.backup_dir = str(ctx.body.backup_dir, 500);
+    const problem = ctx.body.backup_dir && backup.folderProblem(ctx.body.backup_dir);
+    if (problem) throw bad(problem);
+  }
   if (ctx.body.idle_minutes !== undefined) {
     const m = Number(ctx.body.idle_minutes);
     if (!Number.isInteger(m) || m < 5 || m > 240) throw bad('Sign out after: choose between 5 and 240 minutes.');
@@ -1509,10 +1530,72 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// --- daily backups to a folder (usually a USB drive)
+
+/** The backup folder: BACKUP_DIR (for hosted set-ups) or the one chosen in Settings. */
+const backupDir = () => process.env.BACKUP_DIR || getSettings().backup_dir || '';
+
+function runBackup(user, force) {
+  const dir = backupDir();
+  if (!dir) throw bad('Choose a backup folder first.');
+  const day = localDay(now());
+  if (!force && db.prepare('SELECT 1 FROM backups WHERE day = ? AND ok = 1').get(day)) return null;
+  try {
+    const r = backup.makeBackup(db, dir, day);
+    const detail = { records: r.check.records, audit_entries: r.check.audit_entries, last_seal: r.check.last_seal, removed: r.removed.length };
+    db.prepare('INSERT INTO backups (at, day, file, size, ok, detail) VALUES (?,?,?,?,1,?)').run(now(), day, r.file, r.size, JSON.stringify(detail));
+    audit(user || { id: null, username: 'automatic' }, 'backup.create', '', null, { file: path.basename(r.file), size: r.size, restore_test: 'passed', ...detail });
+    return { ok: true, file: r.file, size: r.size, ...detail };
+  } catch (e) {
+    db.prepare('INSERT INTO backups (at, day, file, ok, error) VALUES (?,?,?,0,?)').run(now(), day, dir, e.message);
+    throw bad(e.message);
+  }
+}
+
+function backupStatus() {
+  const dir = backupDir();
+  const lastOk = db.prepare('SELECT at, file, size, detail FROM backups WHERE ok = 1 ORDER BY id DESC LIMIT 1').get();
+  const last = db.prepare('SELECT at, ok, error FROM backups ORDER BY id DESC LIMIT 1').get();
+  const stale = !lastOk || Date.now() - new Date(lastOk.at).getTime() > 48 * 3600 * 1000;
+  return {
+    configured: !!dir, folder: dir, from_env: !!process.env.BACKUP_DIR,
+    last_ok: lastOk ? { at: lastOk.at, file: path.basename(lastOk.file), size: lastOk.size, ...JSON.parse(lastOk.detail) } : null,
+    last_error: last && !last.ok ? { at: last.at, error: last.error } : null,
+    stale,
+  };
+}
+
+route('GET', '/api/backup-status', () => backupStatus());
+
+route('GET', '/api/backups', () => {
+  const st = backupStatus();
+  let files = [];
+  if (st.configured && !backup.folderProblem(st.folder)) files = backup.listBackups(st.folder);
+  return { ...st, keep: backup.KEEP, files, history: db.prepare('SELECT at, file, size, ok, error FROM backups ORDER BY id DESC LIMIT 10').all() };
+}, { admin: true });
+
+route('POST', '/api/backups/now', (ctx) => runBackup(ctx.user, true), { admin: true });
+
+function autoBackup() {
+  try { if (backupDir()) runBackup(null, false); } catch { /* recorded in the backups table; the dashboard shows it */ }
+}
+
 setInterval(processSmsQueue, 2 * 60 * 1000).unref();
+setTimeout(autoBackup, 30 * 1000).unref();
+setInterval(autoBackup, 60 * 60 * 1000).unref();
 setTimeout(() => stampSeal().catch(() => {}), 20 * 1000).unref();
 setInterval(() => stampSeal().catch(() => {}), 60 * 60 * 1000).unref();
 processSmsQueue();
+
+if (process.argv[2] === '--check-backup') {
+  const file = process.argv[3];
+  if (!file || !fs.existsSync(file)) { console.error('Usage: node server.js --check-backup <backup file>'); process.exit(1); }
+  const r = backup.testRestore(file);
+  console.log(r.integrity === 'ok'
+    ? `This backup opens and is not damaged. It holds ${r.records} records, ${r.patients} patients and ${r.audit_entries} audit entries. Last seal: ${r.last_seal}`
+    : 'This backup is DAMAGED. Do not restore from it; use an earlier one.');
+  process.exit(r.integrity === 'ok' ? 0 : 1);
+}
 
 if (process.argv[2] === '--reset-2fa') {
   const name = String(process.argv[3] || '').toLowerCase();
@@ -1524,6 +1607,15 @@ if (process.argv[2] === '--reset-2fa') {
   });
   console.log(`Two-step sign-in is off for ${u.username}. They can sign in with their password and set it up again in Settings.`);
   process.exit(0);
+}
+
+// Stop cleanly when the computer or the hosting service asks (finish writes, close the database).
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    server.close();
+    try { db.close(); } catch { /* already closed */ }
+    process.exit(0);
+  });
 }
 
 server.listen(PORT, HOST, () => {

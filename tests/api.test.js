@@ -554,3 +554,36 @@ test('two-step sign-in for administrators: set up, code, recovery code, reset', 
   const v = (await admin('GET', '/api/verify')).body;
   assert.deepEqual(v.problems.filter((p) => /Audit entry|audit log is|chain/i.test(p)), [], 'the audit chain is intact');
 });
+
+test('backups: folder check, back up now with a restore check, status for everyone, command-line check', async () => {
+  const { spawnSync } = require('node:child_process');
+  const admin = client();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  const staff = client();
+  assert.equal((await staff('POST', '/api/login', { username: 'staff2', password: 'staffpass123' })).status, 200);
+  assert.equal((await staff('GET', '/api/backup-status')).body.configured, false);
+  assert.equal((await admin('POST', '/api/backups/now')).status, 400);
+  let r = await admin('PUT', '/api/settings', { backup_dir: path.join(dir, 'missing-usb') });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /is the drive plugged in/);
+  const usb = path.join(dir, 'usb');
+  fs.mkdirSync(usb);
+  assert.equal((await admin('PUT', '/api/settings', { backup_dir: usb })).status, 200);
+  r = await admin('POST', '/api/backups/now');
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const records = (await admin('GET', '/api/verify')).body.records;
+  assert.equal(r.body.records, records);
+  const st = (await staff('GET', '/api/backup-status')).body;
+  assert.deepEqual([st.configured, st.stale, st.last_error, st.last_ok.records], [true, false, null, records]);
+  assert.equal((await staff('GET', '/api/backups')).status, 403);
+  const list = (await admin('GET', '/api/backups')).body;
+  assert.equal(list.files.length, 1);
+  const out = spawnSync(process.execPath, [path.join(__dirname, '..', 'server.js'), '--check-backup', path.join(usb, list.files[0].file)], { env: { ...process.env, DATA_DIR: dir }, encoding: 'utf8' });
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, new RegExp(`not damaged\. It holds ${records} records`));
+  // The USB drive is unplugged: the attempt is recorded and shown as a failure.
+  fs.rmSync(usb, { recursive: true });
+  assert.equal((await admin('POST', '/api/backups/now')).status, 400);
+  assert.match((await staff('GET', '/api/backup-status')).body.last_error.error, /cannot be reached/);
+  assert.equal((await admin('PUT', '/api/settings', { backup_dir: '' })).status, 200);
+});

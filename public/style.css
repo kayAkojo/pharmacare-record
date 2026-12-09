@@ -149,6 +149,7 @@ pre.stored { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .72rem; 
 #adrbox[open] { background: var(--warn-soft); border-radius: 8px; padding: .4rem .8rem .8rem; }
 [hidden] { display: none !important; }
 html.is-locked { overflow: hidden; }
+#bkform .f, #tfaoffform .f { flex: 1 1 22rem; }
 #lock { position: fixed; inset: 0; background: var(--bg); z-index: 30; overflow: auto; }
 code.key { font-size: 1.05rem; letter-spacing: .06em; background: var(--brand-soft); padding: .15rem .4rem; border-radius: 4px; word-break: break-all; }
 .steps li { margin-bottom: .5rem; }

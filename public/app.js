@@ -257,9 +257,10 @@ function setupView(app) {
 // ------------------------------------------------------------------ dashboard
 
 async function dashboardView(view) {
-  const [st, recent, due] = await Promise.all([api('GET', '/api/stats'), api('GET', '/api/encounters'), api('GET', '/api/followups')]);
+  const [st, recent, due, bk] = await Promise.all([api('GET', '/api/stats'), api('GET', '/api/encounters'), api('GET', '/api/followups'), api('GET', '/api/backup-status')]);
   view.innerHTML = `
     <div class="row spread" style="margin-bottom:1rem"><h1 style="margin:0">Dashboard</h1><div class="row">${S.user.role === 'admin' ? '<a class="btn" href="#/report">Monthly report</a>' : ''}<a class="btn primary big" href="#/new">+ New consultation record</a></div></div>
+    ${backupWarning(bk)}
     ${S.user.role === 'admin' && !S.user.totp ? '<div class="note warn" style="margin-bottom:1rem"><b>Protect your administrator account.</b> Turn on two-step sign-in (a code from your phone as well as the password) in <a href="#/settings">Settings</a>.</div>' : ''}
     <div class="stats">
       <div class="stat"><b>${st.today}</b><span>Recorded today</span></div>
@@ -276,6 +277,23 @@ async function dashboardView(view) {
     if (!note) return;
     try { await api('POST', `/api/encounters/${b.dataset.fudone}/followup-done`, { note }); toast('Follow-up recorded.'); dashboardView(view); } catch (err) { fail(err); }
   }));
+}
+
+/** One line saying how the backups stand. */
+function backupLine(b) {
+  if (!b.configured) return '<p><span class="badge warn">Off</span> No backup folder is chosen yet.</p>';
+  const ok = b.last_ok ? `Last good backup: <b>${fmtDT(b.last_ok.at)}</b> (${b.last_ok.records} records, restore check passed).` : 'No backup has been made yet.';
+  return `<p>${b.last_error ? `<span class="badge bad">Failed</span> ${esc(b.last_error.error)}<br>` : b.stale ? '<span class="badge warn">Overdue</span> ' : '<span class="badge ok">Working</span> '}<span class="small">${ok}</span></p>`;
+}
+
+/** Dashboard warning when backups are off, failing or more than two days old. */
+function backupWarning(b) {
+  if (b.configured && !b.last_error && !b.stale) return '';
+  const fix = S.user.role === 'admin' ? ' Fix it in <a href="#/settings">Settings</a>.' : ' Please tell the administrator.';
+  const msg = !b.configured ? '<b>Automatic backups are off.</b> If this computer fails, the records could be lost.'
+    : b.last_error ? `<b>The last backup failed.</b> ${esc(b.last_error.error)}`
+    : `<b>No backup for more than two days.</b> ${b.last_ok ? 'The last one was ' + fmtDT(b.last_ok.at) + '.' : ''} Is the computer left on, and the backup drive plugged in?`;
+  return `<div class="note ${b.configured ? 'bad' : 'warn'}" style="margin-bottom:1rem">${msg}${fix}</div>`;
 }
 
 /** Each change of a claim's status, from the audit trail. */
@@ -1084,6 +1102,7 @@ async function settingsView(view) {
   const seals = await api('GET', '/api/seals');
   const allergy = await api('GET', '/api/allergy-groups');
   const tfa = admin ? await api('GET', '/api/2fa') : null;
+  const bk = admin ? await api('GET', '/api/backups') : null;
   const feeList = (() => { try { return JSON.parse(S.settings.service_fees || '{}'); } catch { return {}; } })();
   const roleName = { admin: 'Administrator', pharmacist: 'Pharmacist', staff: 'Pharmacy staff' };
   view.innerHTML = `<h1>Settings</h1>
@@ -1155,8 +1174,18 @@ async function settingsView(view) {
         ${f('Role', 'role', { options: ['pharmacist', 'staff', 'admin'] })}${f('Registration no.', 'licence_no')}
         ${f('Temporary password', 'password', { type: 'password', required: true, hint: 'At least 8 characters', auto: 'new-password' })}
       </div><div class="row" style="margin-top:.8rem"><button>Add staff member</button></div></form></div>
-    <div class="card"><h2>Backup</h2><p class="small muted">Downloads a complete copy of the database. Do this regularly and keep copies somewhere other than this computer.</p>
-      <a class="btn" href="/api/backup">Download backup</a></div>` : ''}
+    <div class="card" id="backups"><h2>Backups</h2>
+      <p class="small muted">Once a day the app saves a complete copy into the folder below (best on a USB drive kept away from this computer) and keeps the newest ${bk.keep}. Each copy is opened and checked against the live records straight after it is made.</p>
+      ${bk.from_env ? `<p>Folder (set by the server's settings): <b>${esc(bk.folder)}</b></p>` : `<form id="bkform" class="row" style="align-items:flex-end">${f('Backup folder', 'backup_dir', { value: bk.folder, placeholder: 'e.g. E:\\PharmaCare backups', hint: 'The full path of a folder on a USB drive or another disk.' })}<button>Save folder</button></form>`}
+      ${backupLine(bk)}
+      ${bk.files.length ? `<details><summary>${bk.files.length} backup${bk.files.length === 1 ? '' : 's'} in the folder</summary><ul class="small">${bk.files.map((x) => `<li>${esc(x.file)} (${(x.size / 1048576).toFixed(1)} MB)</li>`).join('')}</ul></details>` : ''}
+      <div class="row" style="margin-top:.8rem">${bk.configured ? '<button type="button" class="primary" id="bknow">Back up now</button>' : ''}<a class="btn" href="/api/backup">Download a copy to this computer</a></div>
+      <details style="margin-top:.6rem"><summary>How to restore from a backup</summary><ol class="small">
+        <li>Close the PharmaCare Record window (the black server window) so nothing is being saved.</li>
+        <li>In the data folder (C:\\PharmaCareData), rename <code>pharmacy.db</code> to <code>pharmacy-old.db</code>. Keep it.</li>
+        <li>Copy the backup you want into that folder and rename it <code>pharmacy.db</code>.</li>
+        <li>Start PharmaCare Record again, sign in, and run <b>Check record integrity</b> below.</li></ol>
+        <p class="small muted">To test any backup file without restoring it: <code>node server.js --check-backup "E:\\PharmaCare backups\\pharmacare-backup-2026-12-09.db"</code></p></details></div>` : ''}
     <form class="card" id="mypw"><h2>Change my password</h2><div class="grid">
       ${f('Current password', 'current', { type: 'password', required: true, auto: 'current-password' })}
       ${f('New password', 'password', { type: 'password', required: true, auto: 'new-password' })}
@@ -1226,6 +1255,14 @@ async function settingsView(view) {
     if (!pw) return;
     try { await api('PUT', '/api/users/' + b.dataset.reset, { password: pw }); toast('Password reset.'); } catch (err) { fail(err); }
   }));
+  if ($('#bkform')) $('#bkform').onsubmit = async (e) => {
+    e.preventDefault();
+    try { S.settings = await api('PUT', '/api/settings', readForm(e.target)); toast('Backup folder saved.'); settingsView(view); } catch (err) { fail(err); }
+  };
+  if ($('#bknow')) $('#bknow').onclick = async (e) => {
+    e.target.disabled = true;
+    try { const r = await api('POST', '/api/backups/now'); toast(`Backed up and checked: ${r.records} records.`); settingsView(view); } catch (err) { fail(err); settingsView(view); }
+  };
   $$('[data-reset2fa]').forEach((b) => (b.onclick = async () => {
     if (!confirm('Turn off two-step sign-in for this person (for example, a lost phone)? They can set it up again after signing in with their password.')) return;
     try { await api('POST', `/api/users/${b.dataset.reset2fa}/reset-2fa`); toast('Two-step sign-in turned off.'); settingsView(view); } catch (err) { fail(err); }
