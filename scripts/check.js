@@ -99,7 +99,7 @@ async function start() {
   edgeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcr-edge-'));
 
   server = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
-    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR: dataDir }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR: dataDir, TSA_URLS: 'off' }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let errors = '';
   server.stderr.on('data', (d) => (errors += d));

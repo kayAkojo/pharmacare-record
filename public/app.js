@@ -530,6 +530,7 @@ async function recordView(view, id) {
       <h3>Record fingerprint (SHA-256)</h3>
       <div class="hash">${esc(r.content_hash)}</div>
       <p class="small muted">Locked on ${fmtDT(c.recorded_at)}. Any change to this record after that moment would change this fingerprint.</p>
+      <p class="small">${r.timestamp ? `<b>Outside timestamp:</b> proven to exist by ${fmtDT(r.timestamp.gen_time)} (independent timestamp by ${esc(r.timestamp.tsa)}). <a class="no-print" href="/api/seals/${r.timestamp.id}/receipt">Download the receipt</a>` : '<span class="muted">Outside timestamp: not yet. The day’s records are timestamped by an independent service once a day.</span>'}</p>
     </div>
 
     <form class="card no-print" id="addendum"><h2>Add an addendum</h2>
@@ -669,11 +670,19 @@ async function settingsView(view) {
   const templates = await api('GET', '/api/templates');
   const canReview = S.user.role !== 'staff' && !!S.user.licence_no;
   const smsLog = await api('GET', '/api/sms');
+  const seals = await api('GET', '/api/seals');
   const roleName = { admin: 'Administrator', pharmacist: 'Pharmacist', staff: 'Pharmacy staff' };
   view.innerHTML = `<h1>Settings</h1>
     <div class="card"><h2>Check that records are intact</h2>
       <p class="small muted">Every record is fingerprinted when saved, and every action is written to a sealed log where each entry locks the one before it. This check re-computes all of it.</p>
-      <button id="verify">Run integrity check</button><div id="vresult" style="margin-top:.8rem"></div></div>
+      <button id="verify">Run integrity check</button><div id="vresult" style="margin-top:.8rem"></div>
+      <h3>Outside timestamp</h3>
+      <p class="small muted">Once a day the seal (a fingerprint only, no patient details) is sent to an independent timestamp service, which signs that it existed at that time. This proves in court that records were not made or changed later.</p>
+      <p class="small">${!seals.enabled ? 'Turned off on this computer.'
+        : seals.last ? `<b>Last timestamp:</b> ${fmtDT(seals.last.gen_time)} by ${esc(seals.last.tsa)} (${seals.count} in total). <a href="/api/seals/${seals.last.id}/receipt">Download the receipt</a>`
+        : 'No timestamp yet.'}
+        ${seals.lastError ? `<br><span class="badge bad">Last try failed</span> <span class="muted">${esc(seals.lastError)} It will try again within the hour.</span>` : ''}</p>
+      ${admin && seals.enabled ? '<button id="stampnow" type="button">Timestamp now</button>' : ''}</div>
     <div class="card"><h2>Consultation templates</h2>
       <p class="small muted">Templates speed up common consultations. Each one must be checked by a pharmacist against your national treatment guidelines and approved here. Approvals are recorded under the pharmacist’s name. If a template’s content is changed, it goes back to draft and needs approving again.</p>
       <div class="table-wrap"><table><thead><tr><th>Template</th><th>Status</th><th></th></tr></thead><tbody>
@@ -751,6 +760,14 @@ async function settingsView(view) {
     };
     $('#tdetail').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }));
+  if ($('#stampnow')) $('#stampnow').onclick = async (e) => {
+    e.target.disabled = true;
+    try {
+      const r = await api('POST', '/api/seals/now');
+      toast(r.stamped ? 'Timestamped.' : r.skipped);
+      settingsView(view);
+    } catch (err) { fail(err); e.target.disabled = false; }
+  };
   $('#mypw').onsubmit = async (e) => {
     e.preventDefault();
     try { await api('POST', '/api/me/password', readForm(e.target)); e.target.reset(); toast('Password changed.'); } catch (err) { fail(err); }

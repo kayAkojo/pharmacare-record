@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { startFakeTsa } = require('./helpers/fake-tsa.js');
 
 const PORT = 3400 + Math.floor(Math.random() * 500);
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -14,10 +15,13 @@ const PW = crypto.randomBytes(12).toString('base64url');
 let dir;
 let proc;
 
+let fakeTsa;
+
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcr-test-'));
+  fakeTsa = await startFakeTsa();
   proc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR: dir },
+    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR: dir, TSA_URLS: fakeTsa.url },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let errors = '';
@@ -32,6 +36,7 @@ after(async () => {
   const gone = new Promise((r) => proc.once('exit', r));
   proc.kill();
   await gone;
+  await fakeTsa.close();
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may still hold the file briefly */ }
 });
 
@@ -238,4 +243,55 @@ test('payer claim files: own layout, matching, refusals, batch submit', async ()
   await staff('POST', '/api/login', { username: 'staff2', password: 'staffpass123' });
   assert.equal((await staff('POST', '/api/payers', { name: 'Sneaky', kind: 'insurer' })).status, 403);
   assert.equal((await staff('GET', `/api/payers/${volta.id}/claims`)).status, 200, 'staff can still prepare claims');
+});
+
+test('outside timestamp of the seal: stamp, skip, receipt, record line, tampering', async () => {
+  const admin = client();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  const pat = (await admin('POST', '/api/patients', { full_name: 'Seal Patient' })).body;
+  const rec = (await admin('POST', '/api/encounters', { patient_id: pat.id, type: 'Minor ailment consultation', complaint: 'x' })).body;
+  assert.equal((await admin('GET', `/api/encounters/${rec.id}`)).body.timestamp, null, 'not covered yet');
+
+  let s = (await admin('GET', '/api/seals')).body;
+  assert.equal(s.enabled, true);
+  assert.equal(s.last, null);
+
+  fakeTsa.mode.value = 'wrong-hash';
+  let r = await admin('POST', '/api/seals/now');
+  assert.equal(r.status, 502);
+  assert.match(r.body.error, /stamped a different fingerprint/);
+  assert.match((await admin('GET', '/api/seals')).body.lastError, /different fingerprint/);
+
+  fakeTsa.mode.value = 'ok';
+  r = await admin('POST', '/api/seals/now');
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const stamp = r.body.stamped;
+  assert.equal(stamp.gen_time, '2026-12-09T12:00:00.000Z');
+  assert.match(stamp.seal, /^[0-9a-f]{64}$/);
+  assert.equal((await admin('GET', '/api/seals')).body.lastError, '');
+  assert.deepEqual((await admin('POST', '/api/seals/now')).body, { skipped: 'Nothing new since the last timestamp.' });
+
+  const enc = (await admin('GET', `/api/encounters/${rec.id}`)).body;
+  assert.equal(enc.timestamp.id, stamp.id, 'the record is now covered');
+  r = await admin('GET', `/api/seals/${stamp.id}/receipt`);
+  assert.equal(r.status, 200);
+  assert.match(r.type, /application\/timestamp-reply/);
+
+  const staff = client();
+  await staff('POST', '/api/login', { username: 'staff2', password: 'staffpass123' });
+  assert.equal((await staff('POST', '/api/seals/now')).status, 403);
+
+  // Only the earlier SMS tampering is reported; the timestamp checks out.
+  let v = (await admin('GET', '/api/verify')).body;
+  assert.ok(!v.problems.some((p) => p.startsWith('Outside timestamp')), JSON.stringify(v.problems));
+
+  // The database refuses to change a receipt; forcing it is detected.
+  const { DatabaseSync } = require('node:sqlite');
+  const raw = new DatabaseSync(path.join(dir, 'pharmacy.db'));
+  assert.throws(() => raw.exec(`DELETE FROM seals WHERE id = ${stamp.id}`), /cannot be deleted/);
+  raw.exec('DROP TRIGGER seals_no_update');
+  raw.exec(`UPDATE seals SET seal = '${'0'.repeat(64)}' WHERE id = ${stamp.id}`);
+  raw.close();
+  v = (await admin('GET', '/api/verify')).body;
+  assert.ok(v.problems.some((p) => p.startsWith(`Outside timestamp #${stamp.id}`)), JSON.stringify(v.problems));
 });

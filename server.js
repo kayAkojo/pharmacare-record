@@ -14,6 +14,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { CONSULTATION_TYPES, canonical, loadTemplates, checkDangerSigns } = require('./lib/templates.js');
 const { MAX_ATTEMPTS, normalisePhone, confirmationText, PROVIDERS, attemptSend } = require('./lib/sms.js');
 const claimsLib = require('./lib/claims.js');
+const tsa = require('./lib/timestamp.js');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -143,6 +144,21 @@ CREATE TRIGGER IF NOT EXISTS sms_fixed BEFORE UPDATE OF encounter_id, to_phone, 
   BEGIN SELECT RAISE(ABORT, 'an SMS message cannot be changed'); END;
 CREATE TRIGGER IF NOT EXISTS sms_no_delete BEFORE DELETE ON sms_messages
   BEGIN SELECT RAISE(ABORT, 'the SMS log cannot be deleted'); END;
+
+-- Outside timestamps of the audit log's seal (RFC 3161 receipts). Never changed or deleted.
+CREATE TABLE IF NOT EXISTS seals (
+  id INTEGER PRIMARY KEY,
+  audit_id INTEGER NOT NULL,
+  seal TEXT NOT NULL,
+  tsa TEXT NOT NULL,
+  gen_time TEXT NOT NULL,
+  token BLOB NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS seals_no_update BEFORE UPDATE ON seals
+  BEGIN SELECT RAISE(ABORT, 'a timestamp receipt cannot be changed'); END;
+CREATE TRIGGER IF NOT EXISTS seals_no_delete BEFORE DELETE ON seals
+  BEGIN SELECT RAISE(ABORT, 'a timestamp receipt cannot be deleted'); END;
 
 -- Insurers and company schemes, each with its own claim-file layout.
 CREATE TABLE IF NOT EXISTS payers (
@@ -534,6 +550,11 @@ function verifyIntegrity() {
     smsLogged.delete(m.id);
   }
   for (const id of smsLogged.keys()) problems.push(`An SMS (internal id ${id}) is in the audit log but missing from the database.`);
+  const auditAt = db.prepare('SELECT hash FROM audit_log WHERE id = ?');
+  for (const t of db.prepare('SELECT id, audit_id, seal, token FROM seals').all()) {
+    if (auditAt.get(t.audit_id)?.hash !== t.seal) problems.push(`Outside timestamp #${t.id}: the audit log no longer matches the fingerprint that was timestamped.`);
+    try { if (tsa.parseResponse(Buffer.from(t.token)).hash !== t.seal) throw new Error(); } catch { problems.push(`Outside timestamp #${t.id}: the receipt does not match its fingerprint.`); }
+  }
   return { ok: problems.length === 0, problems, records: encounters.length, addenda: addenda.length, audit_entries: count, seal: prev, checked_at: now() };
 }
 
@@ -681,6 +702,7 @@ route('GET', '/api/encounters/:id', (ctx) => {
     claim: db.prepare('SELECT status, amount_paid, note, updated_at FROM claims WHERE encounter_id = ?').get(id),
     sms: db.prepare(`SELECT ${SMS_COLUMNS} FROM sms_messages WHERE encounter_id = ? ORDER BY id`).all(id),
     audit: db.prepare("SELECT at, username, action, detail FROM audit_log WHERE entity = 'encounter' AND entity_id = ? ORDER BY id").all(id),
+    timestamp: recordTimestamp(id),
   };
 });
 
@@ -880,6 +902,68 @@ route('POST', '/api/payers/:id/mark-submitted', (ctx) => {
   return { updated: recs.length };
 });
 
+// --- outside timestamps of the daily seal
+
+const TSA_URLS = process.env.TSA_URLS === 'off' ? [] : (process.env.TSA_URLS ? process.env.TSA_URLS.split(',').map((u) => u.trim()).filter(Boolean) : tsa.DEFAULT_TSA_URLS);
+const sealState = { lastTry: '', lastError: '' };
+const localDay = (iso) => new Date(iso).toLocaleDateString('en-CA');
+const sealRow = (r) => r && { id: r.id, audit_id: r.audit_id, seal: r.seal, tsa: r.tsa, gen_time: r.gen_time, created_at: r.created_at };
+
+/** Timestamp the current seal, at most once a day and only if something new was recorded. */
+async function stampSeal(force = false) {
+  if (!TSA_URLS.length) return { skipped: 'Outside timestamps are turned off.' };
+  const head = db.prepare('SELECT id, hash FROM audit_log ORDER BY id DESC LIMIT 1').get();
+  if (!head) return { skipped: 'Nothing recorded yet.' };
+  const last = db.prepare('SELECT * FROM seals ORDER BY id DESC LIMIT 1').get();
+  if (last && db.prepare("SELECT COUNT(*) AS c FROM audit_log WHERE id > ? AND action != 'seal.timestamp'").get(last.audit_id).c === 0) {
+    return { skipped: 'Nothing new since the last timestamp.' };
+  }
+  if (!force && last && localDay(last.created_at) === localDay(now())) return { skipped: 'Already timestamped today.' };
+  sealState.lastTry = now();
+  const errors = [];
+  for (const url of TSA_URLS) {
+    try {
+      const r = await tsa.requestTimestamp(url, head.hash);
+      const host = new URL(url).host;
+      const id = tx(() => {
+        const info = db.prepare('INSERT INTO seals (audit_id, seal, tsa, gen_time, token, created_at) VALUES (?,?,?,?,?,?)')
+          .run(head.id, head.hash, host, r.genTime, r.token, now());
+        audit(null, 'seal.timestamp', 'seal', Number(info.lastInsertRowid), { audit_id: head.id, seal: head.hash, tsa: host, gen_time: r.genTime });
+        return Number(info.lastInsertRowid);
+      });
+      sealState.lastError = '';
+      return { stamped: sealRow(db.prepare('SELECT * FROM seals WHERE id = ?').get(id)) };
+    } catch (e) {
+      errors.push(e.name === 'TimeoutError' ? `${url} did not answer in time.` : e.message);
+    }
+  }
+  sealState.lastError = errors.join(' ');
+  throw new HttpError(502, 'Could not reach a timestamp service. ' + sealState.lastError);
+}
+
+/** The first outside timestamp that covers this record, if any. */
+function recordTimestamp(encounterId) {
+  const created = db.prepare("SELECT id FROM audit_log WHERE action = 'record.create' AND entity_id = ? ORDER BY id LIMIT 1").get(encounterId);
+  return created ? sealRow(db.prepare('SELECT * FROM seals WHERE audit_id >= ? ORDER BY id LIMIT 1').get(created.id)) || null : null;
+}
+
+route('GET', '/api/seals', () => ({
+  enabled: TSA_URLS.length > 0,
+  services: TSA_URLS.map((u) => new URL(u).host),
+  last: sealRow(db.prepare('SELECT * FROM seals ORDER BY id DESC LIMIT 1').get()) || null,
+  count: db.prepare('SELECT COUNT(*) AS c FROM seals').get().c,
+  ...sealState,
+}));
+
+route('POST', '/api/seals/now', async () => stampSeal(true), { admin: true });
+
+route('GET', '/api/seals/:id/receipt', (ctx) => {
+  const t = db.prepare('SELECT id, token FROM seals WHERE id = ?').get(Number(ctx.params.id));
+  if (!t) throw new HttpError(404, 'Timestamp receipt not found.');
+  ctx.res.writeHead(200, { 'Content-Type': 'application/timestamp-reply', 'Content-Disposition': `attachment; filename="timestamp-${t.id}.tsr"` });
+  ctx.res.end(Buffer.from(t.token));
+});
+
 // --- administration
 route('GET', '/api/verify', () => verifyIntegrity());
 
@@ -1036,7 +1120,7 @@ const server = http.createServer(async (req, res) => {
     if (!m.r.open && !user) throw new HttpError(401, 'Please sign in.');
     if (m.r.admin && user.role !== 'admin') throw new HttpError(403, 'Only an administrator can do that.');
     const body = req.method === 'GET' ? {} : await readBody(req);
-    const out = m.r.handler({ req, res, user, body, query: url.searchParams, params: m.params });
+    const out = await m.r.handler({ req, res, user, body, query: url.searchParams, params: m.params });
     if (!res.writableEnded && !res.headersSent) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(out ?? null));
@@ -1050,6 +1134,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 setInterval(processSmsQueue, 2 * 60 * 1000).unref();
+setTimeout(() => stampSeal().catch(() => {}), 20 * 1000).unref();
+setInterval(() => stampSeal().catch(() => {}), 60 * 60 * 1000).unref();
 processSmsQueue();
 
 server.listen(PORT, HOST, () => {
