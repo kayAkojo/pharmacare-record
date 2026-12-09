@@ -129,6 +129,14 @@ dl.kv dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .coled td { vertical-align: middle; }
 .coled input, .coled select { width: 100%; }
 .coled .acts { white-space: nowrap; }
+.sigbox { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .8rem; }
+#sigpad { display: block; width: 100%; max-width: 600px; aspect-ratio: 600 / 180; border: 1px solid var(--line); border-radius: 8px; background: #fff; touch-action: none; margin: .5rem 0; cursor: crosshair; }
+.atts { display: flex; flex-wrap: wrap; gap: 1rem; margin: .5rem 0; }
+.atts figure { margin: 0; width: 190px; font-size: .8rem; }
+.atts img { width: 190px; height: 140px; object-fit: cover; border: 1px solid var(--line); border-radius: 6px; display: block; background: #fff; }
+.atts .pdf { display: grid; place-items: center; width: 190px; height: 140px; border: 1px solid var(--line); border-radius: 6px; font-weight: 700; color: var(--muted); text-decoration: none; }
+.atts figcaption { margin-top: .3rem; overflow-wrap: anywhere; }
+.sigshow img { max-width: 300px; width: 100%; border-bottom: 1px solid var(--ink); display: block; }
 #toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); z-index: 20; max-width: 92vw; }
 #toast div { background: #17231f; color: #fff; padding: .7rem 1.1rem; border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.25); }
 #toast div.bad { background: var(--bad); }

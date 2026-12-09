@@ -295,3 +295,57 @@ test('outside timestamp of the seal: stamp, skip, receipt, record line, tamperin
   v = (await admin('GET', '/api/verify')).body;
   assert.ok(v.problems.some((p) => p.startsWith(`Outside timestamp #${stamp.id}`)), JSON.stringify(v.problems));
 });
+
+test('attachments and on-screen signatures: locked, typed by content, checked', async () => {
+  const admin = client();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  const pat = (await admin('POST', '/api/patients', { full_name: 'File Patient' })).body;
+  const png = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), crypto.randomBytes(200)]);
+  const base = { patient_id: pat.id, type: 'Minor ailment consultation', complaint: 'x' };
+
+  let r = await admin('POST', '/api/encounters', { ...base, signature: { image: 'data:image/png;base64,' + png.toString('base64'), signer: 'Nobody' } });
+  assert.equal(r.status, 400, 'signer must be patient or caregiver');
+  r = await admin('POST', '/api/encounters', { ...base, signature: { image: Buffer.from('%PDF-1.4 xxxxxxx').toString('base64'), signer: 'Patient' } });
+  assert.equal(r.status, 400, 'a signature must be a picture');
+  r = await admin('POST', '/api/encounters', { ...base, signature: { image: 'data:image/png;base64,' + png.toString('base64'), signer: 'Caregiver' } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const id = r.body.id;
+  let rec = (await admin('GET', `/api/encounters/${id}`)).body;
+  assert.equal(rec.content.data.signature.signer, 'Caregiver');
+  assert.equal(rec.content.data.signature.sha256, crypto.createHash('sha256').update(png).digest('hex'), 'the signature fingerprint is inside the locked record');
+  assert.equal(rec.attachments.length, 1);
+  assert.equal(rec.attachments[0].kind, 'signature');
+  const unsigned = (await admin('GET', `/api/encounters/${(await admin('POST', '/api/encounters', base)).body.id}`)).body;
+  assert.equal(unsigned.content.data.signature, null);
+
+  // Files: real type decides; programs and web pages are refused.
+  const pdf = Buffer.from('%PDF-1.4\n' + 'x'.repeat(500));
+  r = await admin('POST', `/api/encounters/${id}/attachments`, { filename: 'lab result.exe', note: 'Malaria RDT', data: pdf.toString('base64') });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual([r.body.filename, r.body.mime], ['lab result.pdf', 'application/pdf']);
+  const fileId = r.body.id;
+  assert.equal((await admin('POST', `/api/encounters/${id}/attachments`, { filename: 'x.png', data: Buffer.from('<svg onload=alert(1)></svg>').toString('base64') })).status, 400);
+  assert.equal((await admin('POST', `/api/encounters/999999/attachments`, { filename: 'x.pdf', data: pdf.toString('base64') })).status, 404);
+  r = await admin('POST', `/api/encounters/${id}/attachments`, { filename: 'big.pdf', data: Buffer.concat([pdf, Buffer.alloc(5.2 * 1024 * 1024)]).toString('base64') });
+  assert.ok([400, 413].includes(r.status), 'too large: ' + r.status);
+
+  r = await admin('GET', `/api/attachments/${fileId}`);
+  assert.equal(r.status, 200);
+  assert.match(r.type, /application\/pdf/);
+  rec = (await admin('GET', `/api/encounters/${id}`)).body;
+  assert.deepEqual(rec.attachments.map((a) => [a.kind, a.filename, a.note]), [['signature', 'signature.png', 'Signed on screen by the caregiver'], ['file', 'lab result.pdf', 'Malaria RDT']]);
+  assert.ok(!('data' in rec.attachments[0]), 'the list does not carry the file bytes');
+
+  let v = (await admin('GET', '/api/verify')).body;
+  assert.ok(!v.problems.some((p) => p.startsWith('Attachment')), JSON.stringify(v.problems));
+
+  // The database refuses changes; a forced swap of the file is detected.
+  const { DatabaseSync } = require('node:sqlite');
+  const raw = new DatabaseSync(path.join(dir, 'pharmacy.db'));
+  assert.throws(() => raw.exec(`DELETE FROM attachments WHERE id = ${fileId}`), /cannot be deleted/);
+  raw.exec('DROP TRIGGER att_no_update');
+  raw.prepare('UPDATE attachments SET data = ? WHERE id = ?').run(Buffer.from('%PDF-1.4 forged'), fileId);
+  raw.close();
+  v = (await admin('GET', '/api/verify')).body;
+  assert.ok(v.problems.some((p) => p.startsWith(`Attachment #${fileId}`)), JSON.stringify(v.problems));
+});

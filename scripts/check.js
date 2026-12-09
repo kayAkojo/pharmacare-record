@@ -165,7 +165,7 @@ async function day() {
   });
 
   let recordId;
-  await step('new record with a template, danger signs and SMS', async () => {
+  await step('new record with a template, danger signs, SMS and signature', async () => {
     await go('#/new');
     await js(`const q = document.querySelector('#pq'); q.value = 'Efua'; q.dispatchEvent(new Event('input', { bubbles: true })); return 1;`);
     await waitFor(`document.querySelector('#presults button')`, 'the patient search result');
@@ -179,16 +179,36 @@ async function day() {
       r.fee_consult.value = '30'; r.fee_consult.dispatchEvent(new Event('input', { bubbles: true }));
       r.payer.value = 'Insurance'; r.insurer.value = 'Check Health'; r.insurance_no.value = 'CH-1';
       r.consent.checked = true; return 1;`);
+    // Sign with real mouse movements on the pad.
+    const box = await js(`const c = document.querySelector('#sigpad'); c.scrollIntoView({ block: 'center' }); const b = c.getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height };`);
+    const at = (fx, fy) => ({ x: box.x + box.w * fx, y: box.y + box.h * fy });
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...at(0.1, 0.6), button: 'left', clickCount: 1 });
+    for (let i = 1; i <= 20; i++) await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at(0.1 + i * 0.035, 0.6 - Math.sin(i / 2) * 0.25), button: 'left', buttons: 1 });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at(0.8, 0.5), button: 'left', clickCount: 1 });
+    if ((await js(`return document.querySelector('#sigstate').textContent;`)) !== 'Signed') throw new Error('The signature pad did not register the signature.');
     await shot('02-new-record');
     await js(`window.confirm = () => true; document.querySelector('#rec').requestSubmit(); return 1;`);
     await waitFor(`/^#\\/record\\/\\d+$/.test(location.hash) && document.querySelector('#view h3')`, 'the saved record');
     recordId = await js(`return location.hash.split('/')[2];`);
     const text = await js(`return document.querySelector('#view').innerText;`);
-    for (const want of ['Test mode: recorded, not actually sent', 'Your record ref is PCR-', 'Uncomplicated lower UTI']) {
+    for (const want of ['Test mode: recorded, not actually sent', 'Your record ref is PCR-', 'Uncomplicated lower UTI', 'Yes, by the patient']) {
       if (!text.includes(want)) throw new Error(`The saved record does not show "${want}".`);
     }
+    await waitFor(`document.querySelector('.sigshow img')?.naturalWidth > 0`, 'the signature picture');
     await shot('03-record');
     return `record ${recordId}`;
+  });
+
+  await step('attach a scanned prescription (PDF)', async () => {
+    const pdf = path.join(dataDir, 'prescription.pdf');
+    fs.writeFileSync(pdf, ['%PDF-1.4', '1 0 obj << /Type /Catalog >> endobj', 'trailer << /Root 1 0 R >>', '%%EOF', ''].join('\n'));
+    const { root } = await cdp('DOM.getDocument');
+    const { nodeId } = await cdp('DOM.querySelector', { nodeId: root.nodeId, selector: '#attach input[type=file]' });
+    await cdp('DOM.setFileInputFiles', { nodeId, files: [pdf] });
+    await js(`const f = document.querySelector('#attach'); f.note.value = 'Original prescription'; f.requestSubmit(); return 1;`);
+    await waitFor(`document.querySelector('.atts figcaption')?.textContent.includes('Original prescription')`, 'the attachment on the record');
+    await js(`document.querySelector('.atts').scrollIntoView({ block: 'center' }); return 1;`);
+    await shot('03b-attachment');
   });
 
   await step('claim file for the insurer', async () => {

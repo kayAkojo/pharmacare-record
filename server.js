@@ -15,6 +15,7 @@ const { CONSULTATION_TYPES, canonical, loadTemplates, checkDangerSigns } = requi
 const { MAX_ATTEMPTS, normalisePhone, confirmationText, PROVIDERS, attemptSend } = require('./lib/sms.js');
 const claimsLib = require('./lib/claims.js');
 const tsa = require('./lib/timestamp.js');
+const files = require('./lib/files.js');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -144,6 +145,27 @@ CREATE TRIGGER IF NOT EXISTS sms_fixed BEFORE UPDATE OF encounter_id, to_phone, 
   BEGIN SELECT RAISE(ABORT, 'an SMS message cannot be changed'); END;
 CREATE TRIGGER IF NOT EXISTS sms_no_delete BEFORE DELETE ON sms_messages
   BEGIN SELECT RAISE(ABORT, 'the SMS log cannot be deleted'); END;
+
+-- Attachments (scans, photos) and on-screen signatures. Never changed or deleted.
+CREATE TABLE IF NOT EXISTS attachments (
+  id INTEGER PRIMARY KEY,
+  encounter_id INTEGER NOT NULL REFERENCES encounters(id),
+  kind TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  data BLOB NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  author TEXT NOT NULL,
+  user_id INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_att_enc ON attachments(encounter_id);
+CREATE TRIGGER IF NOT EXISTS att_no_update BEFORE UPDATE ON attachments
+  BEGIN SELECT RAISE(ABORT, 'an attachment cannot be changed'); END;
+CREATE TRIGGER IF NOT EXISTS att_no_delete BEFORE DELETE ON attachments
+  BEGIN SELECT RAISE(ABORT, 'an attachment cannot be deleted'); END;
 
 -- Outside timestamps of the audit log's seal (RFC 3161 receipts). Never changed or deleted.
 CREATE TABLE IF NOT EXISTS seals (
@@ -376,6 +398,18 @@ function createEncounter(user, b) {
     if (!data.sms.to) throw bad('The phone number for the SMS does not look right. Check it, or untick the SMS box.');
   }
   const total = Math.round((data.fee_consult + data.fee_medicines) * 100) / 100;
+  // Optional on-screen signature: its fingerprint goes into the locked record, the picture into attachments.
+  let signature = null;
+  data.signature = null;
+  if (b.signature && b.signature.image) {
+    const signer = ['Patient', 'Caregiver'].includes(b.signature.signer) ? b.signature.signer : null;
+    if (!signer) throw bad('Say who signed: the patient or a caregiver.');
+    let buf;
+    try { buf = files.decodeBase64(b.signature.image, files.MAX_SIGNATURE_BYTES); } catch (e) { throw bad('Signature: ' + e.message); }
+    if (files.detectType(buf) !== 'image/png') throw bad('The signature could not be read. Clear it and sign again.');
+    signature = buf;
+    data.signature = { signer, sha256: sha(buf) };
+  }
 
   if (b.template_id) {
     const tpl = TEMPLATES.find((t) => t.id === b.template_id);
@@ -429,11 +463,28 @@ function createEncounter(user, b) {
     db.prepare('INSERT INTO claims (encounter_id,status,updated_at,updated_by) VALUES (?,?,?,?)').run(id, 'Not submitted', recordedAt, user.id);
     audit(user, 'record.create', 'encounter', id, { ref, content_hash: hash });
     if (data.sms.consent) queueSms(user, id, ref, encounterAt, data.sms.to);
+    if (signature) addAttachment(user, id, { kind: 'signature', filename: 'signature.png', mime: 'image/png', buf: signature, note: `Signed on screen by the ${data.signature.signer.toLowerCase()}` });
     return { id, ref };
   });
   if (data.sms.consent) setImmediate(processSmsQueue);
   return out;
 }
+
+// ---------------------------------------------------------------- attachments
+
+const authorOf = (u) => `${u.full_name}${u.licence_no ? ' (' + u.licence_no + ')' : ''}`;
+
+/** Store one attachment and log its fingerprint. Call inside tx(). */
+function addAttachment(user, encounterId, { kind, filename, mime, buf, note }) {
+  const hash = sha(buf);
+  const info = db.prepare('INSERT INTO attachments (encounter_id,kind,filename,mime,size,sha256,data,note,author,user_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    .run(encounterId, kind, filename, mime, buf.length, hash, buf, note || '', authorOf(user), user.id, now());
+  const id = Number(info.lastInsertRowid);
+  audit(user, 'attachment.create', 'encounter', encounterId, { attachment_id: id, kind, filename, sha256: hash, size: buf.length });
+  return id;
+}
+
+const ATTACHMENT_COLUMNS = 'id, kind, filename, mime, size, sha256, note, author, created_at';
 
 // ---------------------------------------------------------------- SMS
 
@@ -521,6 +572,7 @@ function verifyIntegrity() {
   const created = new Map(); // encounter id -> logged hash
   const addendaLogged = new Map();
   const smsLogged = new Map();
+  const attLogged = new Map();
   let prev = 'GENESIS';
   let count = 0;
   for (const r of db.prepare('SELECT * FROM audit_log ORDER BY id').all()) {
@@ -530,6 +582,7 @@ function verifyIntegrity() {
     prev = r.hash;
     if (r.action === 'record.create') created.set(r.entity_id, JSON.parse(r.detail).content_hash);
     if (r.action === 'addendum.create') addendaLogged.set(JSON.parse(r.detail).addendum_id, JSON.parse(r.detail).text_hash);
+    if (r.action === 'attachment.create') attLogged.set(JSON.parse(r.detail).attachment_id, JSON.parse(r.detail).sha256);
     if (r.action === 'sms.queue') smsLogged.set(JSON.parse(r.detail).sms_id, JSON.parse(r.detail).body_hash);
   }
   const encounters = db.prepare('SELECT id, ref, content, content_hash FROM encounters').all();
@@ -550,6 +603,16 @@ function verifyIntegrity() {
     smsLogged.delete(m.id);
   }
   for (const id of smsLogged.keys()) problems.push(`An SMS (internal id ${id}) is in the audit log but missing from the database.`);
+  for (const a of db.prepare('SELECT id, encounter_id, kind, sha256, data FROM attachments').all()) {
+    const actual = sha(Buffer.from(a.data));
+    if (actual !== a.sha256 || attLogged.get(a.id) !== actual) problems.push(`Attachment #${a.id}: the file does not match the fingerprint logged when it was added.`);
+    if (a.kind === 'signature') {
+      const c = db.prepare('SELECT ref, content FROM encounters WHERE id = ?').get(a.encounter_id);
+      if (!c || JSON.parse(c.content).data.signature?.sha256 !== actual) problems.push(`Attachment #${a.id}: the signature does not match its record.`);
+    }
+    attLogged.delete(a.id);
+  }
+  for (const id of attLogged.keys()) problems.push(`An attachment (internal id ${id}) is in the audit log but missing from the database.`);
   const auditAt = db.prepare('SELECT hash FROM audit_log WHERE id = ?');
   for (const t of db.prepare('SELECT id, audit_id, seal, token FROM seals').all()) {
     if (auditAt.get(t.audit_id)?.hash !== t.seal) problems.push(`Outside timestamp #${t.id}: the audit log no longer matches the fingerprint that was timestamped.`);
@@ -703,6 +766,7 @@ route('GET', '/api/encounters/:id', (ctx) => {
     sms: db.prepare(`SELECT ${SMS_COLUMNS} FROM sms_messages WHERE encounter_id = ? ORDER BY id`).all(id),
     audit: db.prepare("SELECT at, username, action, detail FROM audit_log WHERE entity = 'encounter' AND entity_id = ? ORDER BY id").all(id),
     timestamp: recordTimestamp(id),
+    attachments: db.prepare(`SELECT ${ATTACHMENT_COLUMNS} FROM attachments WHERE encounter_id = ? ORDER BY id`).all(id),
   };
 });
 
@@ -717,6 +781,30 @@ route('POST', '/api/encounters/:id/addenda', (ctx) => {
     audit(ctx.user, 'addendum.create', 'encounter', id, { addendum_id: Number(info.lastInsertRowid), text_hash: sha(text) });
     return { ok: true };
   });
+});
+
+route('POST', '/api/encounters/:id/attachments', (ctx) => {
+  const id = Number(ctx.params.id);
+  if (!db.prepare('SELECT id FROM encounters WHERE id = ?').get(id)) throw new HttpError(404, 'Record not found.');
+  let buf;
+  try { buf = files.decodeBase64(ctx.body.data, files.MAX_FILE_BYTES); } catch (e) { throw bad(e.message); }
+  const mime = files.detectType(buf);
+  if (!mime) throw bad('Only photos (JPEG, PNG, WebP) and PDF files can be attached.');
+  const filename = files.safeName(ctx.body.filename, mime);
+  const note = str(ctx.body.note, 300);
+  const attId = tx(() => addAttachment(ctx.user, id, { kind: 'file', filename, mime, buf, note }));
+  return { id: attId, filename, mime, size: buf.length };
+}, { maxBody: 8e6 });
+
+route('GET', '/api/attachments/:id', (ctx) => {
+  const a = db.prepare('SELECT * FROM attachments WHERE id = ?').get(Number(ctx.params.id));
+  if (!a) throw new HttpError(404, 'Attachment not found.');
+  ctx.res.writeHead(200, {
+    'Content-Type': a.mime,
+    'Content-Disposition': `${ctx.query.get('download') ? 'attachment' : 'inline'}; filename="${a.filename.replace(/"/g, '')}"`,
+    'Cache-Control': 'private, max-age=3600',
+  });
+  ctx.res.end(Buffer.from(a.data));
 });
 
 route('PUT', '/api/encounters/:id/claim', (ctx) => {
@@ -1065,13 +1153,13 @@ function serveStatic(req, res, pathname) {
   fs.createReadStream(file).pipe(res);
 }
 
-function readBody(req) {
+function readBody(req, max = 1e6) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > 1e6) { reject(new HttpError(413, 'Request too large.')); req.destroy(); return; }
+      if (size > max) { reject(new HttpError(413, 'Request too large.')); req.destroy(); return; }
       chunks.push(c);
     });
     req.on('end', () => {
@@ -1119,7 +1207,7 @@ const server = http.createServer(async (req, res) => {
     const user = currentUser(req);
     if (!m.r.open && !user) throw new HttpError(401, 'Please sign in.');
     if (m.r.admin && user.role !== 'admin') throw new HttpError(403, 'Only an administrator can do that.');
-    const body = req.method === 'GET' ? {} : await readBody(req);
+    const body = req.method === 'GET' ? {} : await readBody(req, m.r.maxBody);
     const out = await m.r.handler({ req, res, user, body, query: url.searchParams, params: m.params });
     if (!res.writableEnded && !res.headersSent) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });

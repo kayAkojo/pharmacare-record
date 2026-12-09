@@ -321,6 +321,10 @@ async function newRecordView(view, q) {
 
       <div class="card">
         ${check('The patient (or caregiver) agreed to this consultation and to a record being kept', 'consent')}
+        <div class="sigbox"><div class="row spread"><span class="small"><b>Signature on screen</b> (optional): the patient or caregiver signs with a finger or the mouse.</span>
+          <label class="small">Signed by <select id="signer"><option>Patient</option><option>Caregiver</option></select></label></div>
+          <canvas id="sigpad" width="600" height="180" aria-label="Signature pad"></canvas>
+          <div class="row"><button type="button" id="sigclear">Clear signature</button><span class="small muted" id="sigstate">Not signed</span></div></div>
         <p class="note warn">Once saved, this record is locked. It cannot be edited or deleted — corrections are added later as dated addenda. It will be saved under your name: <b>${esc(S.user.full_name)}</b>${S.user.licence_no ? ` (${esc(S.user.licence_no)})` : ''}.</p>
         <button class="primary big" id="save">Save and lock record</button>
       </div>
@@ -378,6 +382,7 @@ async function newRecordView(view, q) {
   rec.type.onchange = () => { if (rec.type.value === 'Prescription intervention') $('#rxbox').open = true; };
   rec.referred.onchange = () => { $('#refbox').hidden = !rec.referred.checked; };
   rec.sms_consent.onchange = () => { $('#smsbox').hidden = !rec.sms_consent.checked; };
+  const sig = signaturePad($('#sigpad'), $('#sigclear'), $('#sigstate'));
   const total = () => { $('#total').textContent = money((Number(rec.fee_consult.value) || 0) + (Number(rec.fee_medicines.value) || 0)); };
   rec.fee_consult.oninput = rec.fee_medicines.oninput = total;
   total();
@@ -449,6 +454,7 @@ async function newRecordView(view, q) {
       if (left && !confirm(`${left} danger sign${left === 1 ? ' is' : 's are'} not answered and will be recorded as “not asked”. Save anyway?`)) return;
     }
     if (!body.consent && !confirm('Consent is not ticked. Save the record anyway?')) return;
+    if (sig.signed()) body.signature = { image: $('#sigpad').toDataURL('image/png'), signer: $('#signer').value };
     $('#save').disabled = true;
     try {
       const out = await api('POST', '/api/encounters', body);
@@ -456,6 +462,32 @@ async function newRecordView(view, q) {
       location.hash = '#/record/' + out.id;
     } catch (err) { fail(err); $('#save').disabled = false; }
   };
+}
+
+/** A simple pad to sign on with a finger, pen or mouse. */
+function signaturePad(canvas, clearBtn, stateEl) {
+  const ctx = canvas.getContext('2d');
+  let strokes = 0, drawing = false, last = null;
+  const reset = () => {
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = '#d0d7d4'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(20, canvas.height - 35); ctx.lineTo(canvas.width - 20, canvas.height - 35); ctx.stroke();
+    strokes = 0; stateEl.textContent = 'Not signed';
+  };
+  const point = (e) => { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) * canvas.width / r.width, (e.clientY - r.top) * canvas.height / r.height]; };
+  canvas.onpointerdown = (e) => { drawing = true; last = point(e); canvas.setPointerCapture(e.pointerId); };
+  canvas.onpointermove = (e) => {
+    if (!drawing) return;
+    const p = point(e);
+    ctx.strokeStyle = '#111'; ctx.lineWidth = 2.5; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.beginPath(); ctx.moveTo(...last); ctx.lineTo(...p); ctx.stroke();
+    last = p;
+    if (!strokes) stateEl.textContent = 'Signed';
+    strokes += 1;
+  };
+  canvas.onpointerup = canvas.onpointercancel = () => { drawing = false; };
+  clearBtn.onclick = reset;
+  reset();
+  return { signed: () => strokes > 3 };
 }
 
 // ------------------------------------------------------------------ records
@@ -489,6 +521,8 @@ async function recordView(view, id) {
   const rx = kv([['Prescriber', d.rx_prescriber], ['Facility', d.rx_facility], ['Type of problem', d.rx_problem_type], ['Problem identified', d.rx_problem],
     ['Action taken', d.rx_action], ['Prescriber contacted', d.rx_prescriber_contacted], ["Prescriber's response", d.rx_response]]);
   const vitals = kv([['Blood pressure', d.bp], ['Pulse', d.pulse], ['Temperature', d.temp], ['Blood glucose', d.glucose], ['Weight', d.weight]]);
+  const files = (r.attachments || []).filter((a) => a.kind === 'file');
+  const signed = d.signature ? (r.attachments || []).find((a) => a.kind === 'signature') : null;
   view.innerHTML = `
     <div class="row spread no-print" style="margin-bottom:1rem"><a href="#/records">← All records</a>
       <div class="row"><a class="btn" href="#/patient/${p.id}">Patient history</a><button class="primary" id="print">Print / save as PDF</button></div></div>
@@ -499,7 +533,8 @@ async function recordView(view, id) {
         <div style="text-align:right"><b>${esc(c.ref)}</b><br><span class="small muted">Pharmacy consultation record</span></div></div>
       <h3>Consultation</h3>
       ${kv([['Type', c.type], ['Date and time', fmtDT(c.encounter_at)], ['Recorded on', fmtDT(c.recorded_at) + (lateMin > 60 ? `  (late entry — written ${lateMin >= 2880 ? Math.round(lateMin / 1440) + ' days' : Math.round(lateMin / 60) + ' hours'} after the consultation)` : '')],
-        ['Information given by', d.informant], ['Time spent', d.minutes ? d.minutes + ' minutes' : ''], ['Consent to consultation and record', d.consent ? 'Yes' : 'Not recorded']])}
+        ['Information given by', d.informant], ['Time spent', d.minutes ? d.minutes + ' minutes' : ''], ['Consent to consultation and record', d.consent ? 'Yes' : 'Not recorded'],
+        ['Signed on screen', d.signature ? `Yes, by the ${d.signature.signer.toLowerCase()}` : 'signature' in d ? 'Not signed' : '']])}
       <h3>Patient</h3>
       ${kv([['Name', p.full_name], ['Date of birth', p.dob ? `${fmtD(p.dob)} (${age(p.dob)})` : ''], ['Sex', p.sex], ['Phone', p.phone], ['Known allergies', p.allergies], ['Long-term conditions', p.conditions]])}
       <h3>History</h3>
@@ -526,7 +561,11 @@ async function recordView(view, id) {
       <h3>Recorded by</h3>
       ${kv([['Name', c.recorded_by.full_name], ['Registration no.', c.recorded_by.licence_no], ['Role', c.recorded_by.role === 'staff' ? 'Pharmacy staff' : 'Pharmacist']])}
       ${r.addenda.length ? `<h3>Addenda</h3>${r.addenda.map((a) => `<div class="note" style="margin-bottom:.5rem"><div class="small muted">${fmtDT(a.created_at)} — ${esc(a.author)}</div><div style="white-space:pre-wrap">${esc(a.text)}</div></div>`).join('')}` : ''}
-      <div class="sign"><div>Pharmacist signature and date</div><div>Patient / caregiver signature and date</div></div>
+      ${files.length ? `<h3>Attachments</h3><div class="atts">${files.map((a) => `<figure>
+        ${a.mime.startsWith('image/') ? `<a href="/api/attachments/${a.id}" target="_blank" rel="noopener"><img src="/api/attachments/${a.id}" alt="${esc(a.filename)}"></a>` : `<a class="pdf" href="/api/attachments/${a.id}" target="_blank" rel="noopener">PDF</a>`}
+        <figcaption><b>${esc(a.filename)}</b>${a.note ? ' · ' + esc(a.note) : ''}<br><span class="muted">${fmtDT(a.created_at)} · ${esc(a.author)} · ${Math.ceil(a.size / 1024)} KB</span></figcaption></figure>`).join('')}</div>` : ''}
+      ${signed ? `<h3>Signature</h3><div class="sigshow"><img src="/api/attachments/${signed.id}" alt="Signature"><div class="small">Signed on screen by the ${esc(d.signature.signer.toLowerCase())} when the record was saved, ${fmtDT(signed.created_at)}.</div></div>` : ''}
+      <div class="sign"><div>Pharmacist signature and date</div>${signed ? '' : '<div>Patient / caregiver signature and date</div>'}</div>
       <h3>Record fingerprint (SHA-256)</h3>
       <div class="hash">${esc(r.content_hash)}</div>
       <p class="small muted">Locked on ${fmtDT(c.recorded_at)}. Any change to this record after that moment would change this fingerprint.</p>
@@ -536,6 +575,12 @@ async function recordView(view, id) {
     <form class="card no-print" id="addendum"><h2>Add an addendum</h2>
       <p class="small muted">Use this for corrections, follow-up results or anything learned later. The original stays as it was; your note is added below it with your name and the time.</p>
       <textarea name="text" rows="3" required></textarea><div class="row" style="margin-top:.6rem"><button>Add addendum</button></div></form>
+
+    <form class="card no-print" id="attach"><h2>Attach a file</h2>
+      <p class="small muted">A photo or scan of a prescription, lab result or referral letter (photo or PDF, up to 5 MB). Once attached it is locked to this record and cannot be removed.</p>
+      <div class="grid">${`<label class="f"><span>File</span><input type="file" name="file" accept="image/jpeg,image/png,image/webp,application/pdf" required></label>`}
+        ${f('What is it?', 'note', { placeholder: 'e.g. Original prescription' })}</div>
+      <div class="row" style="margin-top:.6rem"><button id="attachbtn">Attach</button><span class="small muted" id="attachstate"></span></div></form>
 
     <form class="card no-print" id="claim"><h2>Payment / claim</h2><div class="grid">
       ${f('Status', 'status', { options: S.lists.claimStatuses, value: r.claim.status })}
@@ -557,6 +602,33 @@ async function recordView(view, id) {
     e.preventDefault();
     try { await api('PUT', `/api/encounters/${id}/claim`, readForm(e.target)); toast('Claim updated.'); recordView(view, id); } catch (err) { fail(err); }
   };
+  $('#attach').onsubmit = async (e) => {
+    e.preventDefault();
+    const file = e.target.file.files[0];
+    if (!file) return;
+    $('#attachbtn').disabled = true;
+    $('#attachstate').textContent = 'Preparing…';
+    try {
+      const data = await fileForUpload(file);
+      $('#attachstate').textContent = 'Uploading…';
+      await api('POST', `/api/encounters/${id}/attachments`, { filename: file.name, note: e.target.note.value, data });
+      toast('File attached.');
+      recordView(view, id);
+    } catch (err) { fail(err); $('#attachbtn').disabled = false; $('#attachstate').textContent = ''; }
+  };
+}
+
+/** Read a file as base64. Big photos are shrunk to at most 2000 px wide/high first, to save space. */
+async function fileForUpload(file) {
+  const asDataUrl = (blob) => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = () => rej(new Error('The file could not be read.')); fr.readAsDataURL(blob); });
+  if (!/^image\/(jpeg|png|webp)$/.test(file.type) || file.size < 700 * 1024) return asDataUrl(file);
+  const img = await createImageBitmap(file);
+  const scale = Math.min(1, 2000 / Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.85));
+  return asDataUrl(blob);
 }
 
 // ------------------------------------------------------------------ claims
