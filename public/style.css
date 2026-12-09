@@ -147,8 +147,17 @@ pre.stored { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .72rem; 
 .fu li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .55rem 0; border-bottom: 1px solid var(--line); }
 .bad-text { color: var(--bad); }
 #adrbox[open] { background: var(--warn-soft); border-radius: 8px; padding: .4rem .8rem .8rem; }
+[hidden] { display: none !important; }
+html.is-locked { overflow: hidden; }
+#lock { position: fixed; inset: 0; background: var(--bg); z-index: 30; overflow: auto; }
+code.key { font-size: 1.05rem; letter-spacing: .06em; background: var(--brand-soft); padding: .15rem .4rem; border-radius: 4px; word-break: break-all; }
+.steps li { margin-bottom: .5rem; }
+.recovery { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: .5rem; }
+.recovery code { font-size: 1.05rem; padding: .4rem .6rem; border: 1px dashed var(--line); border-radius: 6px; text-align: center; }
+.patientcopy h3 { margin-bottom: .2rem; }
+.patientcopy p { margin-top: .2rem; }
 .sigshow img { max-width: 300px; width: 100%; border-bottom: 1px solid var(--ink); display: block; }
-#toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); z-index: 20; max-width: 92vw; }
+#toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); z-index: 40; max-width: 92vw; }
 #toast div { background: #17231f; color: #fff; padding: .7rem 1.1rem; border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.25); }
 #toast div.bad { background: var(--bad); }
 
@@ -158,6 +167,8 @@ pre.stored { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .72rem; 
 }
 
 @media print {
+  body.print-one #view > :not(.print-target) { display: none !important; }
+  body.print-one .print-target button { display: none !important; }
   body { background: #fff; font-size: 11pt; }
   .top, nav, .no-print, #toast { display: none !important; }
   main { padding: 0; max-width: none; }

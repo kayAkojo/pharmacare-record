@@ -291,6 +291,50 @@ async function day() {
     return 'GHS figures shown';
   });
 
+  await step("patient's copy and access log", async () => {
+    await go(`#/patient-copy/${recordId}`);
+    await waitFor(`document.querySelector('.patientcopy')`, "the patient's copy");
+    const copy = await js(`return document.querySelector('.patientcopy').innerText;`);
+    if (!/why you came/i.test(copy) || /GHS|audit|fingerprint/i.test(copy)) throw new Error("The patient's copy is missing parts or shows internal details.");
+    await shot('06a-patient-copy');
+    const pid = (await api('GET', '/api/patients?q=Efua', null, cookie)).out[0].id;
+    await go(`#/patient/${pid}`);
+    await waitFor(`document.querySelector('#accesslog')`, 'the access log button');
+    await js(`document.querySelector('#accesslog').click(); return 1;`);
+    await waitFor(`document.querySelector('#accessout table')`, 'the access log');
+    const log = await js(`return document.querySelector('#accessout').innerText;`);
+    if (!/Opened the patient's copy/i.test(log) || !/Wrote a record/i.test(log)) throw new Error('The access log is missing entries.');
+    await js(`document.querySelector('#access').scrollIntoView(); return 1;`);
+    await shot('06b-access-log');
+  });
+
+  await step('idle sign-out keeps unsaved typing for the same person', async () => {
+    await go('#/new');
+    await waitFor(`document.querySelector('#rec') && document.querySelector('#rec').complaint`, 'the form');
+    await js(`const c = document.querySelector('#rec').complaint; c.value = 'Unsaved words 123'; return 1;`);
+    await js(`lockScreen('idle'); return 1;`);
+    await waitFor(`document.querySelector('#unlock')`, 'the lock screen');
+    const hidden = await js(`const r = document.querySelector('#lock').getBoundingClientRect(); return getComputedStyle(document.querySelector('#lock')).backgroundColor !== 'rgba(0, 0, 0, 0)' && r.width >= document.documentElement.clientWidth && document.querySelector('#app').inert && getComputedStyle(document.documentElement).overflow === 'hidden';`);
+    if (!hidden) throw new Error('The lock screen does not cover the record underneath.');
+    await shot('06c-lock-screen');
+    const stillIn = await js(`return fetch('/api/state').then((r) => r.json()).then((j) => !!j.user);`);
+    await js(`const f = document.querySelector('#unlock'); f.password.value = ${JSON.stringify(USER.password)}; f.requestSubmit(); return 1;`);
+    await waitFor(`!document.querySelector('#lock')`, 'signing back in');
+    const kept = await js(`return document.querySelector('#rec').complaint.value;`);
+    if (kept !== 'Unsaved words 123') throw new Error('The unsaved text was lost.');
+    if (stillIn) throw new Error('The old session was still valid after the lock.');
+    return 'old session ended, text kept';
+  });
+
+  await step('two-step sign-in set-up screen', async () => {
+    await go('#/settings');
+    await waitFor(`document.querySelector('#tfaon')`, 'the two-step card');
+    await js(`document.querySelector('#tfaon').click(); return 1;`);
+    await waitFor(`document.querySelector('#tfasetup code.key')`, 'the set-up key');
+    await js(`document.querySelector('#tfa').scrollIntoView(); return 1;`);
+    await shot('06d-two-step-setup');
+  });
+
   await step('integrity check', async () => {
     await go('#/settings');
     await js(`document.querySelector('#verify').click(); return 1;`);

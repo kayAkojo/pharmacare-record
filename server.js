@@ -18,6 +18,7 @@ const tsa = require('./lib/timestamp.js');
 const files = require('./lib/files.js');
 const safety = require('./lib/safety.js');
 const reports = require('./lib/reports.js');
+const totp = require('./lib/totp.js');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -51,6 +52,15 @@ CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
+);
+
+-- Two-step sign-in (administrators). enabled_at is empty while being set up.
+CREATE TABLE IF NOT EXISTS user_totp (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id),
+  secret TEXT NOT NULL,
+  enabled_at TEXT,
+  last_counter INTEGER NOT NULL DEFAULT 0,
+  backup_hashes TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS patients (
@@ -303,7 +313,7 @@ function getSettings() {
   for (const r of db.prepare('SELECT key, value FROM settings').all()) out[r.key] = r.value;
   return out;
 }
-const SETTING_KEYS = ['pharmacy_name', 'pharmacy_address', 'pharmacy_phone', 'pharmacy_licence', 'currency', 'default_fee', 'sms_country_code', 'service_fees'];
+const SETTING_KEYS = ['pharmacy_name', 'pharmacy_address', 'pharmacy_phone', 'pharmacy_licence', 'currency', 'default_fee', 'sms_country_code', 'service_fees', 'idle_minutes'];
 function saveSettings(body) {
   const up = db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
   for (const k of SETTING_KEYS) if (body[k] !== undefined) up.run(k, str(body[k], k === 'service_fees' ? 4000 : 300));
@@ -314,7 +324,8 @@ const templateReview = (t) =>
 // Approving clinical content needs a pharmacist: not a staff member, and someone with a registration number.
 const canReviewTemplates = (u) => u.role !== 'staff' && !!u.licence_no;
 
-const publicUser = (u) => u && { id: u.id, username: u.username, full_name: u.full_name, role: u.role, licence_no: u.licence_no, active: u.active };
+const totpOn = (id) => !!db.prepare('SELECT 1 FROM user_totp WHERE user_id = ? AND enabled_at IS NOT NULL').get(id);
+const publicUser = (u) => u && { id: u.id, username: u.username, full_name: u.full_name, role: u.role, licence_no: u.licence_no, active: u.active, totp: totpOn(u.id) };
 
 // ---------------------------------------------------------------- sessions
 
@@ -327,11 +338,21 @@ function parseCookies(req) {
   return out;
 }
 
+// Sessions end after a spell with no activity (Settings: idle_minutes, default 30).
+if (!db.prepare('PRAGMA table_info(sessions)').all().some((c) => c.name === 'last_seen')) db.exec('ALTER TABLE sessions ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0');
+const idleMs = () => { const m = Number(getSettings().idle_minutes); return (Number.isInteger(m) && m >= 5 && m <= 240 ? m : 30) * 60000; };
+
 function currentUser(req) {
   const token = parseCookies(req).sid;
   if (!token) return null;
   const s = db.prepare('SELECT * FROM sessions WHERE token_hash = ?').get(sha(token));
   if (!s || s.expires_at < Date.now()) return null;
+  const t = Date.now();
+  if (s.last_seen && t - s.last_seen > idleMs()) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(s.token_hash);
+    return null;
+  }
+  if (t - s.last_seen > 15000) db.prepare('UPDATE sessions SET last_seen = ? WHERE token_hash = ?').run(t, s.token_hash);
   const u = db.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(s.user_id);
   return u || null;
 }
@@ -339,8 +360,8 @@ function currentUser(req) {
 function startSession(req, res, userId) {
   const token = crypto.randomBytes(32).toString('hex');
   db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
-  db.prepare('INSERT INTO sessions (token_hash,user_id,expires_at) VALUES (?,?,?)').run(
-    sha(token), userId, Date.now() + SESSION_HOURS * 3600 * 1000
+  db.prepare('INSERT INTO sessions (token_hash,user_id,expires_at,last_seen) VALUES (?,?,?,?)').run(
+    sha(token), userId, Date.now() + SESSION_HOURS * 3600 * 1000, Date.now()
   );
   const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
   res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_HOURS * 3600}${secure}`);
@@ -701,11 +722,92 @@ route('POST', '/api/login', (ctx) => {
     failedLogin(username);
     throw new HttpError(401, 'Wrong username or password.');
   }
+  const t2 = db.prepare('SELECT * FROM user_totp WHERE user_id = ? AND enabled_at IS NOT NULL').get(u.id);
+  let how = 'password';
+  if (t2) {
+    const code = str(ctx.body.code, 30);
+    if (!code) return { need_code: true };
+    const step = totp.verify(t2.secret, code);
+    const hashes = JSON.parse(t2.backup_hashes);
+    const backup = hashes.indexOf(sha(totp.normBackup(code)));
+    if (step !== null && step > t2.last_counter) {
+      db.prepare('UPDATE user_totp SET last_counter = ? WHERE user_id = ?').run(step, u.id);
+      how = 'password + code';
+    } else if (step === null && totp.normBackup(code).length === 8 && backup >= 0) {
+      hashes.splice(backup, 1);
+      db.prepare('UPDATE user_totp SET backup_hashes = ? WHERE user_id = ?').run(JSON.stringify(hashes), u.id);
+      how = 'password + recovery code';
+    } else {
+      failedLogin(username);
+      throw new HttpError(401, codeError(t2.secret, code, step !== null));
+    }
+  }
   loginAttempts.delete(username);
   startSession(ctx.req, ctx.res, u.id);
-  audit(u, 'user.login', 'user', u.id, {});
+  audit(u, 'user.login', 'user', u.id, how === 'password' ? {} : { with: how });
   return { ok: true };
 }, { open: true });
+
+function codeError(secret, code, reused) {
+  if (reused) return 'That code has just been used. Wait for the next code in your app.';
+  const off = totp.clockOffsetMinutes(secret, code);
+  if (off) return `That code would be right if this computer's clock were ${Math.abs(off)} minutes ${off > 0 ? 'later' : 'earlier'}. In Windows, turn on "Set time automatically", then try again.`;
+  return 'Wrong code. Type the 6-digit code your authenticator app shows now.';
+}
+
+route('POST', '/api/ping', () => ({ ok: true }));
+
+// --- two-step sign-in (administrators only)
+
+route('GET', '/api/2fa', (ctx) => {
+  const t2 = db.prepare('SELECT enabled_at, backup_hashes FROM user_totp WHERE user_id = ?').get(ctx.user.id);
+  return { enabled: !!(t2 && t2.enabled_at), enabled_at: t2 && t2.enabled_at, recovery_left: t2 && t2.enabled_at ? JSON.parse(t2.backup_hashes).length : 0 };
+}, { admin: true });
+
+route('POST', '/api/2fa/setup', (ctx) => {
+  if (totpOn(ctx.user.id)) throw bad('Two-step sign-in is already on.');
+  const secret = totp.newSecret();
+  db.prepare('INSERT INTO user_totp (user_id, secret) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, enabled_at = NULL, last_counter = 0, backup_hashes = \'[]\'')
+    .run(ctx.user.id, secret);
+  return { secret, url: totp.otpauthUrl(secret, ctx.user.username, getSettings().pharmacy_name || 'PharmaCare Record') };
+}, { admin: true });
+
+route('POST', '/api/2fa/enable', (ctx) => {
+  const t2 = db.prepare('SELECT * FROM user_totp WHERE user_id = ?').get(ctx.user.id);
+  if (!t2) throw bad('Start the set-up first.');
+  if (t2.enabled_at) throw bad('Two-step sign-in is already on.');
+  const step = totp.verify(t2.secret, ctx.body.code);
+  if (step === null) throw bad(codeError(t2.secret, ctx.body.code, false));
+  const codes = totp.newBackupCodes();
+  return tx(() => {
+    db.prepare('UPDATE user_totp SET enabled_at = ?, last_counter = ?, backup_hashes = ? WHERE user_id = ?')
+      .run(now(), step, JSON.stringify(codes.map((c) => sha(totp.normBackup(c)))), ctx.user.id);
+    audit(ctx.user, 'user.2fa_on', 'user', ctx.user.id, {});
+    return { recovery_codes: codes };
+  });
+}, { admin: true });
+
+route('POST', '/api/2fa/disable', (ctx) => {
+  const u = ctx.user;
+  const given = Buffer.from(hashPassword(String(ctx.body.password || ''), u.salt), 'hex');
+  if (!crypto.timingSafeEqual(given, Buffer.from(u.pass_hash, 'hex'))) throw bad('Wrong password.');
+  return tx(() => {
+    db.prepare('DELETE FROM user_totp WHERE user_id = ?').run(u.id);
+    audit(u, 'user.2fa_off', 'user', u.id, {});
+    return { ok: true };
+  });
+}, { admin: true });
+
+route('POST', '/api/users/:id/reset-2fa', (ctx) => {
+  const id = Number(ctx.params.id);
+  if (id === ctx.user.id) throw bad('Turn your own two-step sign-in off in your settings.');
+  if (!db.prepare('SELECT 1 FROM users WHERE id = ?').get(id)) throw new HttpError(404, 'User not found.');
+  return tx(() => {
+    db.prepare('DELETE FROM user_totp WHERE user_id = ?').run(id);
+    audit(ctx.user, 'user.2fa_reset', 'user', id, {});
+    return { ok: true };
+  });
+}, { admin: true });
 
 route('POST', '/api/logout', (ctx) => {
   const token = parseCookies(ctx.req).sid;
@@ -739,8 +841,25 @@ route('POST', '/api/patients', (ctx) => {
 route('GET', '/api/patients/:id', (ctx) => {
   const p = db.prepare('SELECT * FROM patients WHERE id = ?').get(Number(ctx.params.id));
   if (!p) throw new HttpError(404, 'Patient not found.');
+  audit(ctx.user, 'patient.view', 'patient', p.id, {});
   return { ...p, encounters: listEncounters(new URLSearchParams({ patient: String(p.id) })) };
 });
+
+const ACCESS_ACTIONS = ['patient.view', 'record.view', 'record.patient_copy', 'evidence.prepare', 'patient.create', 'patient.update', 'record.create', 'addendum.create', 'attachment.create'];
+/** Who opened or changed this patient's file and records, newest first. */
+route('GET', '/api/patients/:id/access-log', (ctx) => {
+  const id = Number(ctx.params.id);
+  if (!db.prepare('SELECT 1 FROM patients WHERE id = ?').get(id)) throw new HttpError(404, 'Patient not found.');
+  const marks = ACCESS_ACTIONS.map(() => '?').join(',');
+  const rows = db.prepare(
+    `SELECT a.at, a.username, u.full_name, a.action, a.entity, e.ref FROM audit_log a
+     LEFT JOIN users u ON u.id = a.user_id LEFT JOIN encounters e ON a.entity = 'encounter' AND e.id = a.entity_id
+     WHERE a.action IN (${marks}) AND ((a.entity = 'patient' AND a.entity_id = ?) OR (a.entity = 'encounter' AND e.patient_id = ?))
+     ORDER BY a.id DESC LIMIT 1000`
+  ).all(...ACCESS_ACTIONS, id, id);
+  audit(ctx.user, 'patient.access_log', 'patient', id, { rows: rows.length });
+  return rows;
+}, { admin: true });
 
 route('PUT', '/api/patients/:id', (ctx) => {
   const id = Number(ctx.params.id);
@@ -840,7 +959,12 @@ route('POST', '/api/templates/:tid/review', (ctx) => {
 route('GET', '/api/encounters', (ctx) => listEncounters(ctx.query));
 route('POST', '/api/encounters', (ctx) => createEncounter(ctx.user, ctx.body));
 
-route('GET', '/api/encounters/:id', (ctx) => encounterDetail(Number(ctx.params.id)));
+route('GET', '/api/encounters/:id', (ctx) => {
+  const d = encounterDetail(Number(ctx.params.id));
+  const purpose = ctx.query.get('for') === 'patient-copy' ? 'record.patient_copy' : 'record.view';
+  audit(ctx.user, purpose, 'encounter', d.id, {});
+  return d;
+});
 
 route('GET', '/api/encounters/:id/stored', (ctx) => {
   const e = db.prepare('SELECT ref, content FROM encounters WHERE id = ?').get(Number(ctx.params.id));
@@ -854,7 +978,7 @@ route('GET', '/api/encounters/:id/evidence', (ctx) => {
   const id = Number(ctx.params.id);
   const detail = encounterDetail(id);
   const e = db.prepare('SELECT content FROM encounters WHERE id = ?').get(id);
-  const entries = db.prepare("SELECT id, at, username, action, detail, prev_hash, hash FROM audit_log WHERE entity = 'encounter' AND entity_id = ? ORDER BY id").all(id);
+  const entries = db.prepare("SELECT id, at, username, action, detail, prev_hash, hash FROM audit_log WHERE entity = 'encounter' AND entity_id = ? AND action NOT IN ('record.view', 'record.patient_copy', 'evidence.prepare') ORDER BY id").all(id);
   const sealEntry = detail.timestamp ? db.prepare('SELECT id, at, hash FROM audit_log WHERE id = ?').get(detail.timestamp.audit_id) : null;
   const check = verifyIntegrity();
   audit(ctx.user, 'evidence.prepare', 'encounter', id, { ref: detail.content.ref, integrity_ok: check.ok });
@@ -1217,6 +1341,11 @@ route('PUT', '/api/settings', (ctx) => {
     throw bad('The country calling code should be 1 to 4 digits, e.g. 233.');
   }
   if (ctx.body.sms_country_code !== undefined) ctx.body.sms_country_code = str(ctx.body.sms_country_code).replace(/^\+/, '');
+  if (ctx.body.idle_minutes !== undefined) {
+    const m = Number(ctx.body.idle_minutes);
+    if (!Number.isInteger(m) || m < 5 || m > 240) throw bad('Sign out after: choose between 5 and 240 minutes.');
+    ctx.body.idle_minutes = String(m);
+  }
   if (ctx.body.service_fees !== undefined) {
     try { ctx.body.service_fees = JSON.stringify(reports.cleanFees(ctx.body.service_fees, TYPES)); } catch (e) { throw bad(e.message); }
   }
@@ -1384,6 +1513,18 @@ setInterval(processSmsQueue, 2 * 60 * 1000).unref();
 setTimeout(() => stampSeal().catch(() => {}), 20 * 1000).unref();
 setInterval(() => stampSeal().catch(() => {}), 60 * 60 * 1000).unref();
 processSmsQueue();
+
+if (process.argv[2] === '--reset-2fa') {
+  const name = String(process.argv[3] || '').toLowerCase();
+  const u = db.prepare('SELECT * FROM users WHERE username = ?').get(name);
+  if (!u) { console.error(`No user called "${name}". Usage: node server.js --reset-2fa <username>`); process.exit(1); }
+  tx(() => {
+    db.prepare('DELETE FROM user_totp WHERE user_id = ?').run(u.id);
+    audit({ id: null, username: 'command line' }, 'user.2fa_reset', 'user', u.id, { from: 'command line' });
+  });
+  console.log(`Two-step sign-in is off for ${u.username}. They can sign in with their password and set it up again in Settings.`);
+  process.exit(0);
+}
 
 server.listen(PORT, HOST, () => {
   console.log(`PharmaCare Record is running:  http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);

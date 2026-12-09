@@ -475,3 +475,82 @@ test('money: price list, rejected claims need a reason, ageing and monthly repor
   assert.equal((await staff('POST', '/api/login', { username: 'staff2', password: 'staffpass123' })).status, 200);
   assert.equal((await staff('GET', '/api/reports/monthly')).status, 403);
 });
+
+test('access log and the patient copy', async () => {
+  const admin = client();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  const pat = (await admin('POST', '/api/patients', { full_name: 'Access Patient' })).body;
+  const enc = (await admin('POST', '/api/encounters', { patient_id: pat.id, type: 'Minor ailment consultation', complaint: 'Headache' })).body;
+  const staff = client();
+  assert.equal((await staff('POST', '/api/login', { username: 'staff2', password: 'staffpass123' })).status, 200);
+  assert.equal((await staff('GET', `/api/patients/${pat.id}`)).status, 200);
+  assert.equal((await staff('GET', `/api/encounters/${enc.id}`)).status, 200);
+  assert.equal((await admin('GET', `/api/encounters/${enc.id}?for=patient-copy`)).status, 200);
+  assert.equal((await staff('GET', `/api/patients/${pat.id}/access-log`)).status, 403);
+  const log = (await admin('GET', `/api/patients/${pat.id}/access-log`)).body;
+  assert.deepEqual(log.map((r) => `${r.username} ${r.action} ${r.ref || ''}`.trim()), [
+    `admin record.patient_copy ${enc.ref}`, `staff2 record.view ${enc.ref}`, 'staff2 patient.view', `admin record.create ${enc.ref}`, 'admin patient.create',
+  ]);
+});
+
+test('idle sign-out: the session ends after the set minutes with no activity', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const admin = client();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  assert.equal((await admin('PUT', '/api/settings', { idle_minutes: 3 })).status, 400);
+  assert.equal((await admin('PUT', '/api/settings', { idle_minutes: '20' })).body.idle_minutes, '20');
+  const db = new DatabaseSync(path.join(dir, 'pharmacy.db'));
+  const age = (min) => db.prepare('UPDATE sessions SET last_seen = ?').run(Date.now() - min * 60000);
+  age(19);
+  assert.equal((await admin('POST', '/api/ping')).status, 200, 'still inside 20 minutes');
+  age(21);
+  assert.equal((await admin('GET', '/api/state')).body.user, null, 'signed out after 20 quiet minutes');
+  db.close();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  assert.equal((await admin('PUT', '/api/settings', { idle_minutes: '30' })).status, 200);
+});
+
+test('two-step sign-in for administrators: set up, code, recovery code, reset', async () => {
+  const totp = require('../lib/totp.js');
+  const { spawnSync } = require('node:child_process');
+  const admin = client();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  const staff = client();
+  assert.equal((await staff('POST', '/api/login', { username: 'staff2', password: 'staffpass123' })).status, 200);
+  assert.equal((await staff('POST', '/api/2fa/setup')).status, 403, 'administrators only');
+
+  const { secret, url } = (await admin('POST', '/api/2fa/setup')).body;
+  assert.match(url, /^otpauth:\/\/totp\//);
+  const codeAt = (stepsAhead) => totp.codeAt(secret, totp.counterAt(Date.now()) + stepsAhead);
+  assert.equal((await admin('POST', '/api/2fa/enable', { code: '000000' === codeAt(0) ? '111111' : '000000' })).status, 400);
+  const on = await admin('POST', '/api/2fa/enable', { code: codeAt(0) });
+  assert.equal(on.status, 200);
+  assert.equal(on.body.recovery_codes.length, 10);
+  assert.equal((await admin('GET', '/api/state')).body.user.totp, true);
+
+  const fresh = client();
+  let r = await fresh('POST', '/api/login', { username: 'admin', password: PW });
+  assert.deepEqual([r.status, r.body], [200, { need_code: true }]);
+  assert.equal((await fresh('GET', '/api/state')).body.user, null, 'no session from the password alone');
+  r = await fresh('POST', '/api/login', { username: 'admin', password: PW, code: codeAt(0) });
+  assert.equal(r.status, 401, 'the code used to switch it on cannot be used again');
+  assert.match(r.body.error, /just been used/);
+  r = await fresh('POST', '/api/login', { username: 'admin', password: PW, code: codeAt(19 * 2) });
+  assert.match(r.body.error, /clock were 19 minutes later/);
+  assert.equal((await fresh('POST', '/api/login', { username: 'admin', password: PW, code: codeAt(1) })).status, 200);
+  assert.equal((await fresh('GET', '/api/state')).body.user.username, 'admin');
+
+  const rec = on.body.recovery_codes[0];
+  const other = client();
+  assert.equal((await other('POST', '/api/login', { username: 'admin', password: PW, code: rec.toLowerCase() })).status, 200);
+  assert.equal((await other('POST', '/api/login', { username: 'admin', password: PW, code: rec })).status, 401, 'each recovery code works once');
+  assert.equal((await admin('GET', '/api/2fa')).body.recovery_left, 9);
+
+  // Lost phone and codes: the command line turns it off, and the log says so.
+  const out = spawnSync(process.execPath, [path.join(__dirname, '..', 'server.js'), '--reset-2fa', 'admin'], { env: { ...process.env, DATA_DIR: dir }, encoding: 'utf8' });
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, /Two-step sign-in is off for admin/);
+  assert.deepEqual((await client()('POST', '/api/login', { username: 'admin', password: PW })).body, { ok: true });
+  const v = (await admin('GET', '/api/verify')).body;
+  assert.deepEqual(v.problems.filter((p) => /Audit entry|audit log is|chain/i.test(p)), [], 'the audit chain is intact');
+});

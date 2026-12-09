@@ -13,9 +13,18 @@ async function api(method, url, body) {
     body: method === 'GET' ? undefined : JSON.stringify(body || {}),
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && S.user) { S.user = null; render(); }
+  if (res.status === 401 && S.user && url !== '/api/login') lockScreen('expired');
   if (!res.ok) throw new Error(data.error || 'Request failed.');
   return data;
+}
+
+/** Print one card of the page on its own. */
+function printOnly(el) {
+  el.classList.add('print-target');
+  document.body.classList.add('print-one');
+  window.print();
+  document.body.classList.remove('print-one');
+  el.classList.remove('print-target');
 }
 
 let toastTimer;
@@ -98,7 +107,7 @@ async function render() {
   const [pathPart, queryPart] = hash.slice(1).split('?');
   const seg = pathPart.split('/').filter(Boolean);
   if (!S.payerData) S.payerData = await api('GET', '/api/payers').catch(() => null);
-  const active = '#/' + (seg[0] === 'claim-sheet' ? 'claims' : ['record', 'evidence', 'adr'].includes(seg[0]) ? 'records' : seg[0] === 'patient' ? 'patients' : seg[0] || '');
+  const active = '#/' + (seg[0] === 'claim-sheet' ? 'claims' : ['record', 'evidence', 'adr', 'patient-copy'].includes(seg[0]) ? 'records' : seg[0] === 'patient' ? 'patients' : seg[0] || '');
   app.innerHTML = `
     <header class="top"><div class="top-in">
       <div class="brand">${esc(S.settings.pharmacy_name || 'PharmaCare Record')}<small>Consultation &amp; intervention records</small></div>
@@ -121,6 +130,7 @@ async function render() {
     else if (seg[0] === 'claim-sheet') await claimSheetView(view, seg[1], q);
     else if (seg[0] === 'evidence') await evidenceView(view, seg[1]);
     else if (seg[0] === 'adr') await adrView(view, seg[1]);
+    else if (seg[0] === 'patient-copy') await patientCopyView(view, seg[1]);
     else if (seg[0] === 'report' && S.user.role === 'admin') await reportView(view, q);
     else if (seg[0] === 'settings') await settingsView(view);
     else view.innerHTML = '<p>Page not found.</p>';
@@ -147,10 +157,78 @@ function loginView(app) {
     <form class="card" id="login"><h2>Sign in</h2><div class="grid">
       ${f('Username', 'username', { required: true, auto: 'username' })}
       ${f('Password', 'password', { type: 'password', required: true, auto: 'current-password' })}
-      <button class="primary big">Sign in</button></div></form></div>`;
+      <div class="codebox"></div><button class="primary big">Sign in</button></div></form></div>`;
   $('#login').onsubmit = async (e) => {
     e.preventDefault();
-    try { await api('POST', '/api/login', readForm(e.target)); await boot(); } catch (err) { fail(err); }
+    try { if (await submitSignIn(e.target)) await boot(); } catch (err) { fail(err); }
+  };
+}
+
+/** Sign in; when two-step sign-in is on, asks for the code first. Resolves true once signed in. */
+async function submitSignIn(form) {
+  const r = await api('POST', '/api/login', readForm(form));
+  if (r.need_code) {
+    const box = $('.codebox', form);
+    box.innerHTML = f('Code from your authenticator app', 'code', { required: true, auto: 'one-time-code', hint: 'Lost your phone? Type one of your recovery codes instead.' });
+    $('input', box).focus();
+    return false;
+  }
+  return true;
+}
+
+// ------------------------------------------------------------------ idle sign-out
+
+let locked = false, lastActive = Date.now(), lastPing = Date.now();
+const idleMinutes = () => Number(S.settings.idle_minutes) || 30;
+for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart']) {
+  addEventListener(ev, () => {
+    if (locked) return;
+    lastActive = Date.now();
+    // Typing a long record makes no requests; tell the server the session is in use.
+    if (S.user && Date.now() - lastPing > 4 * 60000) { lastPing = Date.now(); api('POST', '/api/ping').catch(() => {}); }
+  }, { capture: true, passive: true });
+}
+setInterval(() => { if (S.user && !locked && Date.now() - lastActive > idleMinutes() * 60000) lockScreen('idle'); }, 10000);
+
+/**
+ * Sign out but keep the page underneath, hidden, so unsaved typing survives. The same person
+ * signing back in carries on; anyone else starts afresh, so they never see it.
+ */
+function lockScreen(reason) {
+  if (locked || !S.user) return;
+  locked = true;
+  const who = S.user;
+  fetch('/api/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+  const app = $('#app');
+  app.inert = true;
+  app.setAttribute('aria-hidden', 'true');
+  document.documentElement.classList.add('is-locked');
+  const box = document.createElement('div');
+  box.id = 'lock';
+  box.innerHTML = `<div class="auth"><form class="card" id="unlock"><h2>Signed out</h2>
+    <p class="small">${reason === 'idle' ? `Signed out after ${idleMinutes()} minutes with no activity, to keep patient records private.` : 'Your session has ended.'} Anything you were typing is kept: sign in again to carry on.</p>
+    <div class="grid">${f('Username', 'username', { value: who.username, required: true, auto: 'username' })}${f('Password', 'password', { type: 'password', required: true, auto: 'current-password' })}
+    <div class="codebox"></div><button class="primary big">Sign in</button></div>
+    <p class="small" style="margin-top:.9rem"><button type="button" class="link" id="fresh">Not ${esc(who.full_name)}? Start afresh</button> <span class="muted">(clears anything unsaved)</span></p></form></div>`;
+  document.body.append(box);
+  $('#unlock [name=password]').focus();
+  $('#fresh').onclick = () => location.replace(location.pathname);
+  $('#unlock').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      if (!(await submitSignIn(e.target))) return;
+      const st = await api('GET', '/api/state');
+      const same = !!st.user && st.user.id === who.id;
+      if (!same) return location.replace(location.pathname);
+      Object.assign(S, st);
+      box.remove();
+      app.inert = false;
+      app.removeAttribute('aria-hidden');
+      document.documentElement.classList.remove('is-locked');
+      locked = false;
+      lastActive = lastPing = Date.now();
+      toast('Signed in again. Your unsaved work is as you left it.');
+    } catch (err) { fail(err); }
   };
 }
 
@@ -182,6 +260,7 @@ async function dashboardView(view) {
   const [st, recent, due] = await Promise.all([api('GET', '/api/stats'), api('GET', '/api/encounters'), api('GET', '/api/followups')]);
   view.innerHTML = `
     <div class="row spread" style="margin-bottom:1rem"><h1 style="margin:0">Dashboard</h1><div class="row">${S.user.role === 'admin' ? '<a class="btn" href="#/report">Monthly report</a>' : ''}<a class="btn primary big" href="#/new">+ New consultation record</a></div></div>
+    ${S.user.role === 'admin' && !S.user.totp ? '<div class="note warn" style="margin-bottom:1rem"><b>Protect your administrator account.</b> Turn on two-step sign-in (a code from your phone as well as the password) in <a href="#/settings">Settings</a>.</div>' : ''}
     <div class="stats">
       <div class="stat"><b>${st.today}</b><span>Recorded today</span></div>
       <div class="stat"><b>${st.month.c}</b><span>This month</span></div>
@@ -301,7 +380,21 @@ async function patientView(view, id) {
       <a class="btn primary" href="#/new?patient=${p.id}">+ New record for this patient</a></div>
     <form class="card" id="pform"><h2>Patient details</h2>${patientFields(p)}
       <div class="row" style="margin-top:.8rem"><button>Save changes</button><span class="small muted">Changes here are logged and do not alter records already saved.</span></div></form>
-    <div class="card"><h2>History (${p.encounters.length})</h2>${recordsTable(p.encounters, { showPatient: false })}</div>`;
+    <div class="card"><h2>History (${p.encounters.length})</h2>${recordsTable(p.encounters, { showPatient: false })}</div>
+    ${S.user.role === 'admin' ? `<div class="card" id="access"><h2>Access log</h2>
+      <p class="small muted">Every time someone opens, prints or changes this patient's file or records, it is logged with their name and the time. Patients may ask who has seen their information.</p>
+      <button type="button" id="accesslog">Show who has opened this file</button><div id="accessout"></div></div>` : ''}`;
+  if ($('#accesslog')) $('#accesslog').onclick = async () => {
+    try {
+      const rows = await api('GET', `/api/patients/${p.id}/access-log`);
+      const what = { 'patient.view': 'Opened the patient file', 'record.view': 'Opened a record', 'record.patient_copy': "Opened the patient's copy", 'evidence.prepare': 'Prepared an evidence bundle',
+        'patient.create': 'Created the patient file', 'patient.update': 'Changed patient details', 'record.create': 'Wrote a record', 'addendum.create': 'Added a note to a record', 'attachment.create': 'Attached a file' };
+      $('#accessout').innerHTML = `<p class="small">${rows.length} entr${rows.length === 1 ? 'y' : 'ies'}, newest first. <button type="button" class="link" id="accessprint">Print</button></p>
+        <div class="table-wrap"><table><thead><tr><th>When</th><th>Who</th><th>What</th><th>Record</th></tr></thead><tbody>
+        ${rows.map((r) => `<tr><td>${fmtDT(r.at)}</td><td>${esc(r.full_name || r.username)}</td><td>${esc(what[r.action] || r.action)}</td><td>${esc(r.ref || '')}</td></tr>`).join('')}</tbody></table></div>`;
+      $('#accessprint').onclick = () => printOnly($('#access'));
+    } catch (err) { fail(err); }
+  };
   $('#pform').onsubmit = async (e) => {
     e.preventDefault();
     try { await api('PUT', '/api/patients/' + id, readForm(e.target)); toast('Patient details saved.'); } catch (err) { fail(err); }
@@ -609,6 +702,32 @@ async function adrView(view, id) {
   $('#print').onclick = () => window.print();
 }
 
+/** A plain-language copy of a record for the patient to take home (no fees, notes or audit details). */
+async function patientCopyView(view, id) {
+  const r = await api('GET', `/api/encounters/${id}?for=patient-copy`);
+  const c = r.content, d = c.data, s = S.settings;
+  const part = (title, text) => (text ? `<h3>${title}</h3><p>${esc(text)}</p>` : '');
+  const meds = d.medicines || [];
+  const next = [d.follow_up, d.follow_up_date && 'Please come back or call us by ' + fmtD(d.follow_up_date) + '.'].filter(Boolean).join(' ');
+  view.innerHTML = `<div class="row spread no-print" style="margin-bottom:1rem"><a href="#/record/${id}">← Back to the record</a><button class="primary" id="print">Print</button></div>
+    <div class="card patientcopy">
+      <h1 style="margin:0">${esc(s.pharmacy_name)}</h1>
+      <p class="small muted" style="margin-top:.2rem">${[s.pharmacy_address, s.pharmacy_phone].filter(Boolean).map(esc).join(' · ')}</p>
+      <h2>Your visit on ${fmtDT(c.encounter_at)}</h2>
+      <p>For <b>${esc(c.patient.full_name)}</b>. Seen by ${esc(c.recorded_by.full_name)}${c.recorded_by.licence_no ? ' (' + esc(c.recorded_by.licence_no) + ')' : ''}. Reference ${esc(c.ref)}.</p>
+      ${part('Why you came', d.complaint)}
+      ${part('What the pharmacist found', d.assessment)}
+      ${meds.length ? `<h3>Your medicines</h3><div class="table-wrap"><table><thead><tr><th>Medicine</th><th>How to take it</th><th>Amount</th></tr></thead><tbody>
+        ${meds.map((m) => `<tr><td>${esc([m.name, m.strength].filter(Boolean).join(' '))}</td><td>${esc(m.directions)}</td><td>${esc(m.qty)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${part('Advice', d.advice)}
+      ${d.referred ? part('You have been referred', [d.referral_to, d.referral_reason].filter(Boolean).join(': ')) : ''}
+      ${part('Next steps', next)}
+      <p class="note warn" style="margin-top:1rem">If you feel worse, or something new worries you, see a doctor or go to the nearest clinic straight away.</p>
+      <p class="small muted">This is your copy. The full record is kept safely at the pharmacy, and you can ask to see it.</p>
+    </div>`;
+  $('#print').onclick = () => window.print();
+}
+
 /** A simple pad to sign on with a finger, pen or mouse. */
 function signaturePad(canvas, clearBtn, stateEl) {
   const ctx = canvas.getContext('2d');
@@ -725,7 +844,7 @@ async function recordView(view, id) {
   const c = r.content, p = c.patient;
   view.innerHTML = `
     <div class="row spread no-print" style="margin-bottom:1rem"><a href="#/records">← All records</a>
-      <div class="row"><a class="btn" href="#/patient/${p.id}">Patient history</a>${c.data.adr ? `<a class="btn" href="#/adr/${id}">ADR report form</a>` : ''}<a class="btn" href="#/evidence/${id}">Evidence bundle</a><button class="primary" id="print">Print / save as PDF</button></div></div>
+      <div class="row"><a class="btn" href="#/patient/${p.id}">Patient history</a>${c.data.adr ? `<a class="btn" href="#/adr/${id}">ADR report form</a>` : ''}<a class="btn" href="#/patient-copy/${id}">Patient's copy</a><a class="btn" href="#/evidence/${id}">Evidence bundle</a><button class="primary" id="print">Print / save as PDF</button></div></div>
     ${recordDoc(r)}
 
     <form class="card no-print" id="addendum"><h2>Add an addendum</h2>
@@ -964,6 +1083,7 @@ async function settingsView(view) {
   const smsLog = await api('GET', '/api/sms');
   const seals = await api('GET', '/api/seals');
   const allergy = await api('GET', '/api/allergy-groups');
+  const tfa = admin ? await api('GET', '/api/2fa') : null;
   const feeList = (() => { try { return JSON.parse(S.settings.service_fees || '{}'); } catch { return {}; } })();
   const roleName = { admin: 'Administrator', pharmacist: 'Pharmacist', staff: 'Pharmacy staff' };
   view.innerHTML = `<h1>Settings</h1>
@@ -1004,7 +1124,13 @@ async function settingsView(view) {
       ${f('Phone', 'pharmacy_phone', { value: s.pharmacy_phone, hint: 'Shown in patient SMS messages' })}${f('Licence / registration no.', 'pharmacy_licence', { value: s.pharmacy_licence })}
       ${f('Country calling code for SMS', 'sms_country_code', { value: s.sms_country_code || '233', hint: 'e.g. 233 for Ghana. Turns 024… into +23324…' })}
       ${f('Currency', 'currency', { value: s.currency })}${f('Default consultation fee', 'default_fee', { type: 'number', value: s.default_fee })}
+      ${f('Sign out after this many minutes with no activity', 'idle_minutes', { type: 'number', value: s.idle_minutes || 30, hint: '5 to 240. Anything being typed is kept on screen.' })}
       </div><div class="row" style="margin-top:.8rem"><button class="primary">Save</button></div></form>
+    <div class="card" id="tfa"><h2>Two-step sign-in for your account</h2>${S.user.totp
+      ? `<p><span class="badge ok">On</span> <span class="small muted">You sign in with your password and a code from your phone. ${tfa.recovery_left} recovery code${tfa.recovery_left === 1 ? '' : 's'} left.</span></p>
+        <button type="button" id="tfaoff">Turn it off…</button><div id="tfaoffbox"></div>`
+      : `<p><span class="badge warn">Off</span> Administrators can see and change everything, so their accounts need a second lock: a 6-digit code from a phone app (Google Authenticator, Microsoft Authenticator or similar) as well as the password.</p>
+        <button class="primary" type="button" id="tfaon">Set up two-step sign-in</button><div id="tfasetup"></div>`}</div>
     <form class="card" id="fees"><h2>Price list</h2>
       <p class="small muted">The consultation fee filled in when a type of record is chosen. It can still be changed on each record. Leave a type blank to use the default fee.</p>
       <div class="grid">${S.lists.types.map((t) => `<label class="f"><span>${esc(t)}</span><input type="number" min="0" step="0.01" data-fee="${esc(t)}" value="${feeList[t] ?? ''}"></label>`).join('')}</div>
@@ -1020,8 +1146,9 @@ async function settingsView(view) {
     <div class="card"><h2>Staff accounts</h2>
       <p class="small muted">Give each person their own account — never share logins. A record is only good evidence if it shows who actually wrote it.</p>
       <div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Registration no.</th><th></th></tr></thead><tbody>
-      ${users.map((u) => `<tr><td>${esc(u.full_name)}</td><td>${esc(u.username)}</td><td>${roleName[u.role]}</td><td>${esc(u.licence_no)}</td>
+      ${users.map((u) => `<tr><td>${esc(u.full_name)}${u.totp ? ' <span class="badge ok">Two-step</span>' : ''}</td><td>${esc(u.username)}</td><td>${roleName[u.role]}</td><td>${esc(u.licence_no)}</td>
         <td class="num">${u.active ? '' : '<span class="badge bad">Deactivated</span> '}<button class="link" data-reset="${u.id}">Reset password</button>
+        ${u.id !== S.user.id && u.totp ? ` · <button class="link" data-reset2fa="${u.id}">Turn off two-step</button>` : ''}
         ${u.id === S.user.id ? '' : ` · <button class="link" data-active="${u.id}" data-to="${u.active ? 0 : 1}">${u.active ? 'Deactivate' : 'Reactivate'}</button>`}</td></tr>`).join('')}</tbody></table></div>
       <form id="newuser" style="margin-top:1rem"><h3>Add a staff member</h3><div class="grid">
         ${f('Full name', 'full_name', { required: true })}${f('Username', 'username', { required: true, auto: 'off' })}
@@ -1099,6 +1226,42 @@ async function settingsView(view) {
     if (!pw) return;
     try { await api('PUT', '/api/users/' + b.dataset.reset, { password: pw }); toast('Password reset.'); } catch (err) { fail(err); }
   }));
+  $$('[data-reset2fa]').forEach((b) => (b.onclick = async () => {
+    if (!confirm('Turn off two-step sign-in for this person (for example, a lost phone)? They can set it up again after signing in with their password.')) return;
+    try { await api('POST', `/api/users/${b.dataset.reset2fa}/reset-2fa`); toast('Two-step sign-in turned off.'); settingsView(view); } catch (err) { fail(err); }
+  }));
+  if ($('#tfaon')) $('#tfaon').onclick = async () => {
+    try {
+      const r = await api('POST', '/api/2fa/setup');
+      $('#tfaon').hidden = true;
+      $('#tfasetup').innerHTML = `<ol class="steps">
+        <li>On your phone, open the authenticator app and choose <b>Add</b>, then <b>Enter a setup key</b> (not "scan").</li>
+        <li>Account name: <b>${esc(S.settings.pharmacy_name || 'PharmaCare Record')}</b>. Key: <code class="key">${r.secret.match(/.{1,4}/g).join(' ')}</code>. Type of key: <b>time based</b>.
+          <br><span class="small muted">On a phone or tablet with the app installed, you can <a href="${esc(r.url)}">open the key in the app</a> instead.</span></li>
+        <li>Type the 6-digit code the app now shows.</li></ol>
+        <form id="tfaform" class="row" style="align-items:flex-end">${f('Code', 'code', { required: true, auto: 'one-time-code' })}<button class="primary">Turn on</button></form>`;
+      $('#tfaform').onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          const out = await api('POST', '/api/2fa/enable', readForm(e.target));
+          S.user.totp = true;
+          $('#tfa').innerHTML = `<h2>Two-step sign-in is on</h2>
+            <p><b>Save these recovery codes now.</b> Each one works once, in place of a phone code, if your phone is lost. They will not be shown again. Print them and keep them somewhere safe, away from this computer.</p>
+            <div class="recovery">${out.recovery_codes.map((c) => `<code>${c}</code>`).join('')}</div>
+            <div class="row" style="margin-top:.8rem"><button type="button" id="recprint">Print the codes</button><button type="button" class="primary" id="recdone">I have saved them</button></div>`;
+          $('#recprint').onclick = () => printOnly($('#tfa'));
+          $('#recdone').onclick = () => settingsView(view);
+        } catch (err) { fail(err); }
+      };
+    } catch (err) { fail(err); }
+  };
+  if ($('#tfaoff')) $('#tfaoff').onclick = () => {
+    $('#tfaoffbox').innerHTML = `<form id="tfaoffform" class="row" style="align-items:flex-end;margin-top:.6rem">${f('Your password', 'password', { type: 'password', required: true, auto: 'current-password' })}<button>Turn off two-step sign-in</button></form>`;
+    $('#tfaoffform').onsubmit = async (e) => {
+      e.preventDefault();
+      try { await api('POST', '/api/2fa/disable', readForm(e.target)); S.user.totp = false; toast('Two-step sign-in is off.'); settingsView(view); } catch (err) { fail(err); }
+    };
+  };
   $$('[data-active]').forEach((b) => (b.onclick = async () => {
     try { await api('PUT', '/api/users/' + b.dataset.active, { active: b.dataset.to === '1' }); settingsView(view); } catch (err) { fail(err); }
   }));
