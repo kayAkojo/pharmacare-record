@@ -49,7 +49,7 @@ function f(label, name, o = {}) {
   } else if (o.area) {
     input = `<textarea ${attrs} rows="${o.rows || 2}">${esc(o.value)}</textarea>`;
   } else {
-    input = `<input ${attrs} type="${o.type || 'text'}" value="${esc(o.value)}" ${o.type === 'number' ? 'step="0.01" min="0"' : ''} ${o.max ? `max="${o.max}"` : ''} ${o.auto ? `autocomplete="${o.auto}"` : ''}>`;
+    input = `<input ${attrs} type="${o.type || 'text'}" value="${esc(o.value)}" ${o.type === 'number' ? 'step="0.01" min="0"' : ''} ${o.max ? `max="${o.max}"` : ''} ${o.auto ? `autocomplete="${o.auto}"` : ''} ${o.list ? `list="${o.list}"` : ''}>`;
   }
   return `<label class="f ${o.wide ? 'wide' : ''}"><span>${esc(label)}${o.required ? ' *' : ''}</span>${input}${o.hint ? `<small>${esc(o.hint)}</small>` : ''}</label>`;
 }
@@ -62,9 +62,16 @@ function readForm(form) {
 }
 
 function claimBadge(r) {
-  if (r.payer !== 'Insurance') return `<span class="badge">${esc(r.payer)}</span>`;
+  if (!(S.lists.claimPayers || []).includes(r.payer)) return `<span class="badge">${esc(r.payer)}</span>`;
   const cls = { Paid: 'ok', Rejected: 'bad', Submitted: 'warn', 'Part paid': 'warn' }[r.claim_status] || '';
   return `<span class="badge ${cls}">${esc(r.claim_status)}</span>`;
+}
+
+/** The insurer or scheme a typed name belongs to (its name or another spelling), if any. */
+function findPayer(text) {
+  const n = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const t = n(text);
+  return t ? (S.payerData?.payers || []).find((p) => [p.name, ...p.aliases].some((a) => n(a) === t)) : null;
 }
 
 const SMS_STATUS = { queued: 'Waiting to send', sent: 'Sent', test: 'Test mode: recorded, not actually sent', failed: 'Not sent: failed' };
@@ -90,15 +97,17 @@ async function render() {
   const hash = location.hash || '#/';
   const [pathPart, queryPart] = hash.slice(1).split('?');
   const seg = pathPart.split('/').filter(Boolean);
-  const active = '#/' + (seg[0] === 'record' ? 'records' : seg[0] === 'patient' ? 'patients' : seg[0] || '');
+  if (!S.payerData) S.payerData = await api('GET', '/api/payers').catch(() => null);
+  const active = '#/' + (seg[0] === 'claim-sheet' ? 'claims' : seg[0] === 'record' ? 'records' : seg[0] === 'patient' ? 'patients' : seg[0] || '');
   app.innerHTML = `
     <header class="top"><div class="top-in">
       <div class="brand">${esc(S.settings.pharmacy_name || 'PharmaCare Record')}<small>Consultation &amp; intervention records</small></div>
       <div class="who">${esc(S.user.full_name)}<br><button id="logout">Sign out</button></div>
     </div></header>
     <nav><div class="nav-in">${NAV.map(([h, t]) => `<a href="${h}" class="${h === active ? 'on' : ''} ${h === '#/new' ? 'cta' : ''}">${t}</a>`).join('')}</div></nav>
-    <main id="view"><p class="loading">Loading…</p></main>`;
-  $('#logout').onclick = async () => { await api('POST', '/api/logout'); S.user = null; location.hash = '#/'; render(); };
+    <main id="view"><p class="loading">Loading…</p></main>
+    <datalist id="payerlist">${(S.payerData?.payers || []).filter((p) => p.active).map((p) => `<option value="${esc(p.name)}">`).join('')}</datalist>`;
+  $('#logout').onclick = async () => { await api('POST', '/api/logout'); S.user = null; S.payerData = null; location.hash = '#/'; render(); };
   const view = $('#view');
   const q = new URLSearchParams(queryPart || '');
   try {
@@ -109,6 +118,7 @@ async function render() {
     else if (seg[0] === 'patients') await patientsView(view);
     else if (seg[0] === 'patient') await patientView(view, seg[1]);
     else if (seg[0] === 'claims') await claimsView(view);
+    else if (seg[0] === 'claim-sheet') await claimSheetView(view, seg[1], q);
     else if (seg[0] === 'settings') await settingsView(view);
     else view.innerHTML = '<p>Page not found.</p>';
   } catch (e) {
@@ -191,7 +201,7 @@ function patientFields(p = {}) {
     ${f('Address / area', 'address', { value: p.address })}
     ${f('Known allergies', 'allergies', { value: p.allergies, placeholder: 'e.g. Penicillin — or "None known"' })}
     ${f('Long-term conditions', 'conditions', { value: p.conditions, placeholder: 'e.g. Hypertension, diabetes' })}
-    ${f('Insurer / scheme', 'insurer', { value: p.insurer })}
+    ${f('Insurer / scheme', 'insurer', { value: p.insurer, list: 'payerlist' })}
     ${f('Insurance / member no.', 'insurance_no', { value: p.insurance_no })}
   </div>`;
 }
@@ -298,7 +308,7 @@ async function newRecordView(view, q) {
         ${f('Consultation / service fee', 'fee_consult', { type: 'number', value: S.settings.default_fee || '' })}
         ${f('Cost of medicines supplied', 'fee_medicines', { type: 'number' })}
         ${f('Who pays', 'payer', { options: L.payers })}
-        ${f('Insurer / scheme', 'insurer')}
+        ${f('Insurer / scheme', 'insurer', { list: 'payerlist' })}
         ${f('Insurance / member no.', 'insurance_no')}
       </div><p><b>Total: <span id="total">${money(0)}</span></b></p></div>
 
@@ -329,7 +339,7 @@ async function newRecordView(view, q) {
       $('#smsbox').hidden = !rec.sms_consent.checked;
       rec.insurer.value = patient.insurer || '';
       rec.insurance_no.value = patient.insurance_no || '';
-      if (patient.insurance_no) rec.payer.value = 'Insurance';
+      if (patient.insurance_no) rec.payer.value = findPayer(patient.insurer)?.kind === 'employer' ? 'Company scheme' : 'Insurance';
     }
   };
   const search = async () => {
@@ -552,8 +562,20 @@ async function recordView(view, id) {
 
 async function claimsView(view) {
   const first = new Date(); first.setDate(1); first.setMinutes(first.getMinutes() - first.getTimezoneOffset());
+  const payers = (S.payerData?.payers || []).filter((p) => p.active);
   view.innerHTML = `<h1>Claims and payments</h1>
-    <form class="card no-print" id="filters"><div class="grid">
+    <form class="card no-print" id="pclaim"><h2>Claim file for one insurer or scheme</h2>
+      ${payers.length ? `<p class="small muted">Builds the claim in that payer’s own layout (set up in Settings). Records are matched by the insurer / scheme name typed on them.</p>
+      <div class="grid">
+        ${`<label class="f"><span>Insurer / scheme</span><select name="payer_id">${payers.map((p) => `<option value="${p.id}">${esc(p.name)}${p.kind === 'employer' ? ' (company scheme)' : ''}</option>`).join('')}</select></label>`}
+        ${f('From', 'from', { type: 'date', value: first.toISOString().slice(0, 10) })}${f('To', 'to', { type: 'date' })}
+        ${f('Claim status', 'claim', { options: ['', ...S.lists.claimStatuses], value: 'Not submitted' })}
+      </div><div class="row" style="margin-top:.8rem">
+        <a class="btn primary" id="pcsv" href="#">Download claim spreadsheet</a><a class="btn" id="psheet" href="#">Printable claim sheet</a>
+        <button type="button" id="pmark">Mark these as submitted</button></div>`
+      : `<p class="small muted">No insurers or company schemes are set up yet. ${S.user.role === 'admin' ? 'Add them in <a href="#/settings">Settings</a>' : 'Ask the administrator to add them in Settings'}, each with the columns its claim form needs.</p>`}
+    </form>
+    <form class="card no-print" id="filters"><h2>Statement of all services</h2><div class="grid">
       ${f('From', 'from', { type: 'date', value: first.toISOString().slice(0, 10) })}${f('To', 'to', { type: 'date' })}
       ${f('Payer', 'payer', { options: ['', ...S.lists.payers], value: 'Insurance' })}
       ${f('Claim status', 'claim', { options: ['', ...S.lists.claimStatuses] })}
@@ -590,7 +612,52 @@ async function claimsView(view) {
   $('#filters').oninput = load;
   $('#filters').onsubmit = (e) => e.preventDefault();
   $('#print').onclick = () => window.print();
+  if (payers.length) {
+    const pform = $('#pclaim');
+    const pq = () => { const v = readForm(pform); const id = v.payer_id; delete v.payer_id; return { id, qs: new URLSearchParams(Object.entries(v).filter(([, x]) => x)) }; };
+    const links = () => { const { id, qs } = pq(); $('#pcsv').href = `/api/payers/${id}/claims.csv?${qs}`; $('#psheet').href = `#/claim-sheet/${id}?${qs}`; };
+    pform.oninput = links;
+    pform.onsubmit = (e) => e.preventDefault();
+    links();
+    $('#pmark').onclick = async () => {
+      const { id, qs } = pq();
+      const name = payers.find((p) => String(p.id) === id).name;
+      if (!confirm(`Mark every “Not submitted” claim for ${name} in these dates as Submitted? Do this after you have sent the claim.`)) return;
+      try {
+        const r = await api('POST', `/api/payers/${id}/mark-submitted`, { from: qs.get('from') || '', to: qs.get('to') || '' });
+        toast(`${r.updated} claim${r.updated === 1 ? '' : 's'} marked as submitted.`);
+        load();
+      } catch (err) { fail(err); }
+    };
+  }
   await load();
+}
+
+/** A printable claim for one payer, in that payer's own columns, with totals and a signature block. */
+async function claimSheetView(view, id, q) {
+  const c = await api('GET', `/api/payers/${id}/claims?${q}`);
+  const s = S.settings;
+  const period = `${c.filters.from ? fmtD(c.filters.from) : 'All dates'}${c.filters.to ? ' to ' + fmtD(c.filters.to) : c.filters.from ? ' to date' : ''}`;
+  const moneyIdx = c.money.findIndex(Boolean);
+  view.innerHTML = `<style>@media print { @page { size: landscape; margin: 12mm; } }</style>
+    <div class="row spread no-print" style="margin-bottom:1rem"><a href="#/claims">← Claims</a>
+      <div class="row"><a class="btn" href="/api/payers/${c.payer.id}/claims.csv?${q}">Download spreadsheet</a><button class="primary" id="print">Print</button></div></div>
+    <div class="card claimsheet">
+      <div class="row spread" style="align-items:flex-start">
+        <div><h1 style="margin:0">${esc(s.pharmacy_name)}</h1>
+          <p class="small" style="margin:.2rem 0">${esc(s.pharmacy_address)}${s.pharmacy_phone ? ' · ' + esc(s.pharmacy_phone) : ''}${s.pharmacy_licence ? ' · Licence ' + esc(s.pharmacy_licence) : ''}</p></div>
+        <div style="text-align:right"><h2 style="margin:0">Claim: ${esc(c.payer.name)}</h2>
+          <p class="small" style="margin:.2rem 0">Period: ${period}${c.filters.claim ? ' · ' + esc(c.filters.claim) : ''}<br>Prepared ${fmtDT(c.generated_at)} · ${c.count} item${c.count === 1 ? '' : 's'}</p></div>
+      </div>
+      ${c.count ? `<div class="table-wrap"><table><thead><tr><th>#</th>${c.headings.map((h, i) => `<th class="${c.money[i] ? 'num' : ''}">${esc(h)}</th>`).join('')}</tr></thead>
+        <tbody>${c.rows.map((r, n) => `<tr><td>${n + 1}</td>${r.map((v, i) => `<td class="${c.money[i] ? 'num' : ''}">${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody>
+        <tfoot>${moneyIdx >= 0 ? `<tr><td colspan="${moneyIdx + 1}">Totals</td>${c.sums.slice(moneyIdx).map((v) => `<td class="num">${v === null ? '' : money(v)}</td>`).join('')}</tr>` : ''}
+          <tr><td colspan="${c.headings.length + 1}"><b>Total claimed: ${money(c.total)}</b> (${c.count} item${c.count === 1 ? '' : 's'})</td></tr></tfoot></table></div>`
+        : '<p class="muted">No records for this insurer or scheme match these filters.</p>'}
+      <p class="small">I confirm that the services listed above were provided at this pharmacy on the dates shown, and that each is supported by a locked record kept here.</p>
+      <div class="sign sign3"><div>Pharmacist in charge: name and registration no.</div><div>Signature and date</div><div>Pharmacy stamp</div></div>
+    </div>`;
+  $('#print').onclick = () => window.print();
 }
 
 // ------------------------------------------------------------------ settings
@@ -629,6 +696,14 @@ async function settingsView(view) {
       ${f('Country calling code for SMS', 'sms_country_code', { value: s.sms_country_code || '233', hint: 'e.g. 233 for Ghana. Turns 024… into +23324…' })}
       ${f('Currency', 'currency', { value: s.currency })}${f('Default consultation fee', 'default_fee', { type: 'number', value: s.default_fee })}
       </div><div class="row" style="margin-top:.8rem"><button class="primary">Save</button></div></form>
+    <div class="card"><h2>Insurers and company schemes</h2>
+      <p class="small muted">Each one gets its own claim file: you choose its columns, their order and their headings to match its claim form. Records are matched to it by the insurer / scheme name typed on them, so add any other spellings staff use.</p>
+      ${S.payerData?.payers.length ? `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Kind</th><th>Columns</th><th></th></tr></thead><tbody>
+        ${S.payerData.payers.map((p) => `<tr><td>${esc(p.name)}${p.aliases.length ? `<br><span class="small muted">Also: ${esc(p.aliases.join(', '))}</span>` : ''}</td>
+          <td>${p.kind === 'employer' ? 'Company scheme' : 'Insurer'}${p.active ? '' : ' <span class="badge">Not in use</span>'}</td><td>${p.layout.columns.length}</td>
+          <td class="num"><button class="link" data-pedit="${p.id}">Edit</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="small muted">None yet.</p>'}
+      <div class="row" style="margin-top:.8rem"><button type="button" data-padd="insurer">Add an insurer</button><button type="button" data-padd="employer">Add a company scheme</button></div>
+      <div id="peditor"></div></div>
     <div class="card"><h2>Staff accounts</h2>
       <p class="small muted">Give each person their own account — never share logins. A record is only good evidence if it shows who actually wrote it.</p>
       <div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Registration no.</th><th></th></tr></thead><tbody>
@@ -697,6 +772,86 @@ async function settingsView(view) {
   $$('[data-active]').forEach((b) => (b.onclick = async () => {
     try { await api('PUT', '/api/users/' + b.dataset.active, { active: b.dataset.to === '1' }); settingsView(view); } catch (err) { fail(err); }
   }));
+  if (S.payerData) {
+    $$('[data-padd]').forEach((b) => (b.onclick = () => payerEditor(view, { kind: b.dataset.padd })));
+    $$('[data-pedit]').forEach((b) => (b.onclick = () => payerEditor(view, S.payerData.payers.find((p) => String(p.id) === b.dataset.pedit))));
+  }
+}
+
+/** Edit one insurer or company scheme: name, other spellings, and the claim file's columns. */
+function payerEditor(view, start) {
+  const meta = S.payerData;
+  const fields = Object.fromEntries(meta.fields.map((x) => [x.key, x]));
+  const d = JSON.parse(JSON.stringify({
+    name: '', aliases: [], active: true, ...start, layout: start.layout || meta.defaults[start.kind],
+  }));
+  const box = $('#peditor');
+  const draw = () => {
+    const employer = d.kind === 'employer';
+    const clinical = d.layout.columns.some((c) => fields[c.field].clinical);
+    box.innerHTML = `<form class="note" id="pform" style="margin-top:1rem">
+      <h3 style="margin-top:0">${d.id ? 'Edit ' + esc(d.name) : employer ? 'New company scheme' : 'New insurer'}</h3>
+      <div class="grid">
+        ${f('Name', 'name', { value: d.name, required: true, placeholder: employer ? 'e.g. Volta Bottling Ltd staff scheme' : 'e.g. Acme Health Insurance' })}
+        <label class="f"><span>Kind</span><select name="kind"><option value="insurer" ${employer ? '' : 'selected'}>Insurer</option><option value="employer" ${employer ? 'selected' : ''}>Company scheme</option></select></label>
+        ${f('Other spellings staff type (one per line)', 'aliases', { area: true, value: d.aliases.join('\n') })}
+        ${f('Date format in the file', 'date_format', { options: meta.dateFormats, value: d.layout.date_format })}
+      </div>
+      ${check('In use (shown in the claim screens)', 'active', d.active)}
+      <h3>Columns in the claim file</h3>
+      ${employer && clinical ? '<div class="note warn small">This company scheme’s file includes clinical details (complaint, diagnosis or medicines). Employers normally should not see these. Keep them only if the scheme requires it and patients have agreed.</div>' : ''}
+      <div class="table-wrap"><table class="coled"><thead><tr><th>#</th><th>Contains</th><th>Heading in the file</th><th>Fixed text</th><th></th></tr></thead><tbody>
+      ${d.layout.columns.map((c, i) => `<tr><td>${i + 1}</td>
+        <td><select data-cf="${i}" aria-label="Column ${i + 1} contains">${meta.fields.map((x) => `<option value="${x.key}" ${x.key === c.field ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select>
+          ${fields[c.field].clinical ? '<span class="small muted">Clinical detail</span>' : ''}</td>
+        <td><input data-ch="${i}" value="${esc(c.heading)}" aria-label="Column ${i + 1} heading"></td>
+        <td>${c.field === 'fixed' ? `<input data-cv="${i}" value="${esc(c.value || '')}" aria-label="Column ${i + 1} fixed text" placeholder="e.g. your provider code">` : ''}</td>
+        <td class="acts"><button type="button" data-up="${i}" aria-label="Move column ${i + 1} up" ${i ? '' : 'disabled'}>↑</button>
+          <button type="button" data-down="${i}" aria-label="Move column ${i + 1} down" ${i < d.layout.columns.length - 1 ? '' : 'disabled'}>↓</button>
+          <button type="button" class="link" data-del="${i}">Remove</button></td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="row" style="margin-top:.8rem"><button type="button" id="cadd">Add a column</button>
+        <button type="button" id="creset">Reset to the standard ${employer ? 'company scheme' : 'insurer'} columns</button></div>
+      <div class="row" style="margin-top:1rem"><button class="primary">Save</button><button type="button" id="pcancel">Cancel</button></div></form>`;
+    const form = $('#pform');
+    const sync = () => {
+      const v = readForm(form);
+      d.name = v.name; d.active = v.active; d.layout.date_format = v.date_format;
+      d.aliases = v.aliases.split('\n').map((x) => x.trim()).filter(Boolean);
+      if (v.kind !== d.kind) { d.kind = v.kind; draw(); }
+    };
+    form.oninput = sync;
+    $$('[data-cf]', form).forEach((el) => (el.onchange = () => {
+      const c = d.layout.columns[el.dataset.cf];
+      if (!c.heading || c.heading === fields[c.field].heading) c.heading = fields[el.value].heading;
+      c.field = el.value;
+      draw();
+    }));
+    $$('[data-ch]', form).forEach((el) => (el.oninput = () => { d.layout.columns[el.dataset.ch].heading = el.value; }));
+    $$('[data-cv]', form).forEach((el) => (el.oninput = () => { d.layout.columns[el.dataset.cv].value = el.value; }));
+    const move = (i, j) => { const cols = d.layout.columns; [cols[i], cols[j]] = [cols[j], cols[i]]; draw(); };
+    $$('[data-up]', form).forEach((el) => (el.onclick = () => move(+el.dataset.up, +el.dataset.up - 1)));
+    $$('[data-down]', form).forEach((el) => (el.onclick = () => move(+el.dataset.down, +el.dataset.down + 1)));
+    $$('[data-del]', form).forEach((el) => (el.onclick = () => { d.layout.columns.splice(+el.dataset.del, 1); draw(); }));
+    $('#cadd').onclick = () => { d.layout.columns.push({ field: 'ref', heading: fields.ref.heading }); draw(); };
+    $('#creset').onclick = () => {
+      if (confirm('Replace these columns with the standard set?')) { d.layout = JSON.parse(JSON.stringify({ ...meta.defaults[d.kind], date_format: d.layout.date_format })); draw(); }
+    };
+    $('#pcancel').onclick = () => { box.innerHTML = ''; };
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      sync();
+      const body = { name: d.name, kind: d.kind, aliases: d.aliases, active: d.active, layout: d.layout };
+      try {
+        await api(d.id ? 'PUT' : 'POST', d.id ? `/api/payers/${d.id}` : '/api/payers', body);
+        S.payerData = await api('GET', '/api/payers');
+        toast('Saved.');
+        settingsView(view);
+      } catch (err) { fail(err); }
+    };
+  };
+  draw();
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 boot().catch((e) => { $('#app').innerHTML = `<p class="loading">Could not start: ${esc(e.message)}</p>`; });

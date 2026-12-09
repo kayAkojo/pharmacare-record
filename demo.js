@@ -49,7 +49,17 @@ const PATIENTS = [
   { full_name: 'Esi Mensah', dob: '2021-01-20', sex: 'Female', phone: '055 000 0103', allergies: 'Penicillin', conditions: '', insurer: '', insurance_no: '' },
   { full_name: 'Yaw Darko', dob: '1984-11-30', sex: 'Male', phone: '027 000 0104', allergies: 'None known', conditions: 'Asthma', insurer: 'Premier Mutual', insurance_no: 'PM-77301' },
   { full_name: 'Akosua Frimpong', dob: '1996-06-18', sex: 'Female', phone: '050 000 0105', allergies: 'None known', conditions: '', insurer: 'Premier Mutual', insurance_no: 'PM-80456' },
-  { full_name: 'Nana Agyeman', dob: '1955-02-07', sex: 'Male', phone: '026 000 0106', allergies: 'None known', conditions: 'Hypertension', insurer: '', insurance_no: '' },
+  { full_name: 'Nana Agyeman', dob: '1955-02-07', sex: 'Male', phone: '026 000 0106', allergies: 'None known', conditions: 'Hypertension', insurer: 'Volta Bottling staff scheme', insurance_no: 'VB-0412' },
+];
+
+// Made-up insurers and a company scheme, each with its own claim-file columns.
+const PAYER_SETUP = [
+  { name: 'Unity Health Plan', kind: 'insurer', aliases: ['Unity'] },
+  { name: 'Premier Mutual', kind: 'insurer', aliases: ['Premier Mutual Health'], layout: { date_format: 'YYYY-MM-DD', columns: [
+    { field: 'fixed', heading: 'Provider code', value: 'GCP-0001' }, { field: 'member_no', heading: 'Member ID' }, { field: 'patient_name', heading: 'Member name' },
+    { field: 'date', heading: 'Service date' }, { field: 'assessment', heading: 'Diagnosis' }, { field: 'medicines', heading: 'Items' },
+    { field: 'total', heading: 'Claim amount' }, { field: 'ref', heading: 'Pharmacy ref' }] } },
+  { name: 'Volta Bottling staff scheme', kind: 'employer', aliases: ['Volta Bottling'] },
 ];
 
 // p = index into PATIENTS; claim = status to set afterwards.
@@ -73,6 +83,8 @@ const RECORDS = [
     advice: 'Fluids and rest. Explained why an antibiotic is not needed. Return immediately if fast breathing, not drinking, drowsy or fever beyond 3 days.', follow_up: 'Return if not improving in 3 days', outcome: 'Treated at pharmacy', minutes: 10, fee_consult: 20, fee_medicines: 18, payer: 'Cash' },
   { p: 1, template: 'bp-check', when: at(0, 10, 10), type: 'Health screening / monitoring', complaint: 'Two-week blood pressure re-check', bp: '138/86', glucose: '7.1 mmol/L fasting', red_flags: 'None', red_flags_screened: true,
     assessment: 'Improved since last visit. Now taking evening doses with pill box.', advice: 'Continue. Praised adherence. Next check in one month.', follow_up: 'Re-check in 1 month', outcome: 'Advice only — no medicine supplied', minutes: 10, fee_consult: 25, payer: 'Insurance' },
+  { p: 5, template: 'bp-check', when: at(2, 15, 0), type: 'Health screening / monitoring', complaint: 'Blood pressure check after hospital discharge', bp: '142/88', red_flags: 'None', red_flags_screened: true,
+    assessment: 'BP slightly above target; taking discharge medicines correctly.', advice: 'Continue discharge medicines. Keep hospital follow-up appointment.', follow_up: 'Re-check in 2 weeks', outcome: 'Advice only — no medicine supplied', minutes: 10, fee_consult: 25, payer: 'Company scheme' },
 ];
 
 async function seed() {
@@ -87,6 +99,7 @@ async function seed() {
     });
     const ids = [];
     const tpls = await call('GET', '/api/templates');
+    for (const p of PAYER_SETUP) await call('POST', '/api/payers', p);
     for (const p of PATIENTS) ids.push((await call('POST', '/api/patients', p)).id);
     for (const r of RECORDS) {
       const { p, when, claim, template, ...fields } = r;
@@ -96,9 +109,10 @@ async function seed() {
         fields.danger_checks = Object.fromEntries(tpl.danger_signs.map((s) => [s, 'absent']));
       }
       const patient = PATIENTS[p];
+      const claimed = fields.payer === 'Insurance' || fields.payer === 'Company scheme';
       const out = await call('POST', '/api/encounters', {
         consent: true, sms_consent: !!patient.phone, sms_to: patient.phone, ...fields, patient_id: ids[p], encounter_at: when,
-        insurer: fields.payer === 'Insurance' ? patient.insurer : '', insurance_no: fields.payer === 'Insurance' ? patient.insurance_no : '',
+        insurer: claimed ? patient.insurer : '', insurance_no: claimed ? patient.insurance_no : '',
       });
       if (claim) {
         const total = (fields.fee_consult || 0) + (fields.fee_medicines || 0);

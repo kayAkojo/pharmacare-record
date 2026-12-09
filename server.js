@@ -13,6 +13,7 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { CONSULTATION_TYPES, canonical, loadTemplates, checkDangerSigns } = require('./lib/templates.js');
 const { MAX_ATTEMPTS, normalisePhone, confirmationText, PROVIDERS, attemptSend } = require('./lib/sms.js');
+const claimsLib = require('./lib/claims.js');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -143,6 +144,18 @@ CREATE TRIGGER IF NOT EXISTS sms_fixed BEFORE UPDATE OF encounter_id, to_phone, 
 CREATE TRIGGER IF NOT EXISTS sms_no_delete BEFORE DELETE ON sms_messages
   BEGIN SELECT RAISE(ABORT, 'the SMS log cannot be deleted'); END;
 
+-- Insurers and company schemes, each with its own claim-file layout.
+CREATE TABLE IF NOT EXISTS payers (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  kind TEXT NOT NULL,
+  aliases TEXT NOT NULL DEFAULT '[]',
+  layout TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_enc_patient ON encounters(patient_id);
 CREATE INDEX IF NOT EXISTS idx_enc_at ON encounters(encounter_at);
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity, entity_id);
@@ -171,7 +184,8 @@ try {
   console.error(`The consultation templates file has a problem, so the app cannot start:\n  ${e.message}`);
   process.exit(1);
 }
-const PAYERS = ['Cash', 'Insurance', 'No charge'];
+const PAYERS = ['Cash', 'Insurance', 'Company scheme', 'No charge'];
+const CLAIM_PAYERS = ['Insurance', 'Company scheme']; // payers that are claimed from, not paid at the counter
 const CLAIM_STATUSES = ['Not submitted', 'Submitted', 'Paid', 'Part paid', 'Rejected'];
 const ROLES = ['admin', 'pharmacist', 'staff'];
 
@@ -540,7 +554,7 @@ route('GET', '/api/state', (ctx) => {
     setupNeeded,
     user: publicUser(ctx.user),
     settings: ctx.user ? getSettings() : { pharmacy_name: getSettings().pharmacy_name || '' },
-    lists: { types: TYPES, payers: PAYERS, claimStatuses: CLAIM_STATUSES, roles: ROLES },
+    lists: { types: TYPES, payers: PAYERS, claimPayers: CLAIM_PAYERS, claimStatuses: CLAIM_STATUSES, roles: ROLES },
   };
 }, { open: true });
 
@@ -728,7 +742,7 @@ route('GET', '/api/stats', () => {
     byType: db.prepare('SELECT type, COUNT(*) AS c FROM encounters WHERE encounter_at >= ? GROUP BY type ORDER BY c DESC').all(monthStart),
     outstanding: db.prepare(
       `SELECT COUNT(*) AS c, COALESCE(SUM(e.total - c.amount_paid),0) AS value FROM encounters e JOIN claims c ON c.encounter_id = e.id
-       WHERE e.payer = 'Insurance' AND c.status IN ('Not submitted','Submitted','Part paid')`
+       WHERE e.payer IN ('Insurance','Company scheme') AND c.status IN ('Not submitted','Submitted','Part paid')`
     ).get(),
     referrals: db.prepare(`SELECT COUNT(*) AS c FROM encounters WHERE encounter_at >= ? AND content LIKE '%"referred":true%'`).get(monthStart).c,
   };
@@ -749,6 +763,121 @@ route('GET', '/api/export/claims.csv', (ctx) => {
     'Content-Disposition': `attachment; filename="claims-${now().slice(0, 10)}.csv"`,
   });
   ctx.res.end('﻿' + lines.join('\r\n'));
+});
+
+// --- payers and their claim files
+
+const payerRow = (r) => r && ({ id: r.id, name: r.name, kind: r.kind, aliases: JSON.parse(r.aliases), layout: JSON.parse(r.layout), active: !!r.active });
+const getPayer = (id) => {
+  const p = payerRow(db.prepare('SELECT * FROM payers WHERE id = ?').get(id));
+  if (!p) throw new HttpError(404, 'Insurer or scheme not found.');
+  return p;
+};
+
+function payerInput(b, existing) {
+  const name = str(b.name ?? existing?.name, 120);
+  if (!name) throw bad('Type the insurer or scheme name.');
+  const kind = b.kind ?? existing?.kind ?? 'insurer';
+  if (!claimsLib.KINDS.includes(kind)) throw bad('Choose whether this is an insurer or a company scheme.');
+  const rawAliases = b.aliases ?? existing?.aliases ?? [];
+  if (!Array.isArray(rawAliases) || rawAliases.length > 20) throw bad('Up to 20 other spellings are allowed.');
+  const aliases = [...new Set(rawAliases.map((a) => str(a, 120)).filter(Boolean))];
+  let layout;
+  try { layout = claimsLib.validateLayout(b.layout ?? existing?.layout ?? claimsLib.defaultLayout(kind)); } catch (e) { throw bad(e.message); }
+  const active = b.active === undefined ? (existing ? existing.active : true) : b.active === true;
+  // A record must never belong to two payers, or it could be claimed twice.
+  const mine = new Set([name, ...aliases].map(claimsLib.normName));
+  for (const other of db.prepare('SELECT * FROM payers WHERE id != ?').all(existing ? existing.id : 0).map(payerRow)) {
+    const clash = [other.name, ...other.aliases].find((n) => mine.has(claimsLib.normName(n)));
+    if (clash) throw bad(`"${clash}" already belongs to ${other.name}. Each name or spelling can belong to only one insurer or scheme.`);
+  }
+  return { name, kind, aliases, layout, active };
+}
+
+route('GET', '/api/payers', () => ({
+  payers: db.prepare('SELECT * FROM payers ORDER BY name').all().map(payerRow),
+  fields: Object.entries(claimsLib.CLAIM_FIELDS).map(([key, x]) => ({ key, label: x.label, heading: x.heading, clinical: !!x.clinical })),
+  dateFormats: claimsLib.DATE_FORMATS,
+  defaults: Object.fromEntries(claimsLib.KINDS.map((k) => [k, claimsLib.defaultLayout(k)])),
+}));
+
+route('POST', '/api/payers', (ctx) => {
+  const p = payerInput(ctx.body, null);
+  return tx(() => {
+    const t = now();
+    const info = db.prepare('INSERT INTO payers (name,kind,aliases,layout,active,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
+      .run(p.name, p.kind, JSON.stringify(p.aliases), JSON.stringify(p.layout), p.active ? 1 : 0, t, t);
+    const id = Number(info.lastInsertRowid);
+    audit(ctx.user, 'payer.create', 'payer', id, p);
+    return getPayer(id);
+  });
+}, { admin: true });
+
+route('PUT', '/api/payers/:id', (ctx) => {
+  const before = getPayer(Number(ctx.params.id));
+  const p = payerInput(ctx.body, before);
+  return tx(() => {
+    db.prepare('UPDATE payers SET name=?, kind=?, aliases=?, layout=?, active=?, updated_at=? WHERE id=?')
+      .run(p.name, p.kind, JSON.stringify(p.aliases), JSON.stringify(p.layout), p.active ? 1 : 0, now(), before.id);
+    audit(ctx.user, 'payer.update', 'payer', before.id, p);
+    return getPayer(before.id);
+  });
+}, { admin: true });
+
+/** The locked records that belong in this payer's claim, oldest first, with their claim status. */
+function payerRecords(payer, query) {
+  const q = new URLSearchParams();
+  for (const k of ['from', 'to', 'claim']) if (query.get(k)) q.set(k, query.get(k));
+  for (const k of ['from', 'to']) if (q.get(k) && !/^\d{4}-\d{2}-\d{2}$/.test(q.get(k))) throw bad('Dates must look like 2026-12-31.');
+  if (q.get('claim') && !CLAIM_STATUSES.includes(q.get('claim'))) throw bad('Unknown claim status.');
+  const f = encounterFilters(q);
+  const where = (f.sql ? f.sql + ' AND ' : 'WHERE ') + `e.payer IN (${CLAIM_PAYERS.map(() => '?').join(',')})`;
+  return db.prepare(
+    `SELECT e.id, e.content, c.status AS claim_status FROM encounters e
+     JOIN patients p ON p.id = e.patient_id LEFT JOIN claims c ON c.encounter_id = e.id
+     ${where} ORDER BY e.encounter_at, e.id`
+  ).all(...f.args, ...CLAIM_PAYERS)
+    .map((r) => ({ id: r.id, claim_status: r.claim_status, content: JSON.parse(r.content) }))
+    .filter((r) => claimsLib.matchesPayer(payer, r.content.data.insurer));
+}
+
+function payerClaim(ctx, format) {
+  const payer = getPayer(Number(ctx.params.id));
+  const recs = payerRecords(payer, ctx.query);
+  const claim = claimsLib.buildClaim(payer, recs.map((r) => r.content), { timeZone: process.env.TZ || undefined, settings: getSettings() });
+  const filters = Object.fromEntries(['from', 'to', 'claim'].map((k) => [k, ctx.query.get(k) || '']));
+  audit(ctx.user, 'export.payer_claims', 'payer', payer.id, { format, rows: recs.length, total: claim.total, filters });
+  return { payer, recs, claim, filters };
+}
+
+route('GET', '/api/payers/:id/claims', (ctx) => {
+  const { payer, recs, claim, filters } = payerClaim(ctx, 'sheet');
+  return { payer: { id: payer.id, name: payer.name, kind: payer.kind }, filters, ...claim, count: recs.length, ids: recs.map((r) => r.id), generated_at: now() };
+});
+
+route('GET', '/api/payers/:id/claims.csv', (ctx) => {
+  const { payer, claim } = payerClaim(ctx, 'csv');
+  const slug = claimsLib.normName(payer.name).replace(/ /g, '-').slice(0, 40) || 'payer';
+  ctx.res.writeHead(200, {
+    'Content-Type': 'text/csv; charset=utf-8',
+    'Content-Disposition': `attachment; filename="claim-${slug}-${now().slice(0, 10)}.csv"`,
+  });
+  ctx.res.end(claimsLib.toCsv(claim.headings, claim.rows));
+});
+
+route('POST', '/api/payers/:id/mark-submitted', (ctx) => {
+  const payer = getPayer(Number(ctx.params.id));
+  const q = new URLSearchParams();
+  for (const k of ['from', 'to']) if (ctx.body[k]) q.set(k, str(ctx.body[k], 10));
+  q.set('claim', 'Not submitted'); // only ever moves "Not submitted" to "Submitted"
+  const recs = payerRecords(payer, q);
+  tx(() => {
+    for (const r of recs) {
+      db.prepare("UPDATE claims SET status='Submitted', updated_at=?, updated_by=? WHERE encounter_id=?").run(now(), ctx.user.id, r.id);
+      audit(ctx.user, 'claim.update', 'encounter', r.id, { status: 'Submitted', previous_status: r.claim_status, payer: payer.name, batch: true });
+    }
+  });
+  return { updated: recs.length };
 });
 
 // --- administration

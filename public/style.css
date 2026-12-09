@@ -124,6 +124,11 @@ dl.kv dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .auth h1 { text-align: center; color: var(--brand); }
 .auth .grid { grid-template-columns: 1fr; }
 .sign { display: none; }
+.claimsheet .sign { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2rem; margin-top: 2.5rem; }
+.claimsheet .sign div { border-top: 1px solid var(--ink, #222); padding-top: .3rem; font-size: .85rem; }
+.coled td { vertical-align: middle; }
+.coled input, .coled select { width: 100%; }
+.coled .acts { white-space: nowrap; }
 #toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); z-index: 20; max-width: 92vw; }
 #toast div { background: #17231f; color: #fff; padding: .7rem 1.1rem; border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.25); }
 #toast div.bad { background: var(--bad); }
@@ -140,5 +145,7 @@ dl.kv dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .card { border: 0; padding: 0; margin-bottom: .6rem; break-inside: avoid; }
   .sign { display: grid; grid-template-columns: 1fr 1fr; gap: 2.5rem; margin-top: 2.2rem; }
   .sign div { border-top: 1px solid #000; padding-top: .3rem; font-size: 9.5pt; }
+  .claimsheet .sign { grid-template-columns: repeat(3, 1fr); }
+  .claimsheet table { font-size: 8.5pt; }
   a { color: inherit; text-decoration: none; }
 }

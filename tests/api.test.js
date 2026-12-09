@@ -45,7 +45,10 @@ function client() {
     });
     const set = res.headers.get('set-cookie');
     if (set) cookie = set.split(';')[0];
-    return { status: res.status, body: await res.json().catch(() => null) };
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* not JSON, e.g. a spreadsheet */ }
+    return { status: res.status, body: json, text, type: res.headers.get('content-type') || '' };
   };
 }
 
@@ -169,4 +172,70 @@ test('SMS confirmation: test mode, refusals, and tampering is caught', async () 
   r = await admin('GET', '/api/verify');
   assert.equal(r.body.ok, false);
   assert.ok(r.body.problems.some((p) => p.startsWith(`SMS #${m.id}`)), JSON.stringify(r.body.problems));
+});
+
+test('payer claim files: own layout, matching, refusals, batch submit', async () => {
+  const admin = client();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  const pat = (await admin('POST', '/api/patients', { full_name: 'Claim Patient', insurer: 'Acme Health', insurance_no: 'ACM-1' })).body;
+  const rec = (o) => admin('POST', '/api/encounters', { patient_id: pat.id, type: 'Minor ailment consultation', complaint: 'Private complaint', assessment: 'Private diagnosis', fee_consult: 20, ...o });
+  const a1 = (await rec({ payer: 'Insurance', insurer: 'Acme Health', insurance_no: 'ACM-1', fee_medicines: 10 })).body;
+  const a2 = (await rec({ payer: 'Insurance', insurer: 'ACME hmo', insurance_no: 'ACM-1' })).body; // another spelling
+  await rec({ payer: 'Cash', insurer: 'Acme Health' }); // paid at the counter: never claimed
+  const v1 = (await rec({ payer: 'Company scheme', insurer: 'Volta Bottling', insurance_no: 'STAFF-9' })).body;
+
+  // Setting up payers: admin only, plain refusals, no shared spellings.
+  const meta = (await admin('GET', '/api/payers')).body;
+  assert.deepEqual(meta.payers, []);
+  const acmeLayout = { date_format: 'YYYY-MM-DD', columns: [{ field: 'fixed', heading: 'Provider', value: 'P-77' }, { field: 'ref', heading: 'Ref' }, { field: 'member_no', heading: 'Member' }, { field: 'total', heading: 'Amount' }] };
+  let r = await admin('POST', '/api/payers', { name: 'Acme Health', kind: 'insurer', aliases: ['ACME HMO'], layout: acmeLayout });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const acme = r.body;
+  r = await admin('POST', '/api/payers', { name: 'Volta Bottling', kind: 'employer' }); // standard company-scheme columns
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const volta = r.body;
+  assert.ok(!volta.layout.columns.some((c) => ['complaint', 'assessment', 'medicines'].includes(c.field)));
+  r = await admin('POST', '/api/payers', { name: 'Other', kind: 'insurer', aliases: ['acme-hmo'] });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /already belongs to Acme Health/);
+  assert.equal((await admin('POST', '/api/payers', { name: 'Bad', kind: 'insurer', layout: { date_format: 'x', columns: [] } })).status, 400);
+  assert.equal((await admin('POST', '/api/payers', { name: 'acme health', kind: 'insurer' })).status, 400, 'same name twice');
+
+  // The insurer's file: its own columns, both spellings, not the cash or company records.
+  r = await admin('GET', `/api/payers/${acme.id}/claims.csv?claim=Not+submitted`);
+  assert.equal(r.status, 200);
+  assert.match(r.type, /text\/csv/);
+  const lines = r.text.replace(/^\ufeff/, '').split('\r\n');
+  assert.equal(lines[0], '"Provider","Ref","Member","Amount"');
+  assert.deepEqual(lines.slice(1), [`"P-77","${a1.ref}","ACM-1","30.00"`, `"P-77","${a2.ref}","ACM-1","20.00"`]);
+  assert.doesNotMatch(r.text, /Private/);
+
+  // The company scheme's sheet: standard columns, no clinical details.
+  r = await admin('GET', `/api/payers/${volta.id}/claims`);
+  assert.deepEqual(r.body.headings, ['Reference', 'Date of service', 'Patient name', 'Staff number', 'Service', 'Amount claimed']);
+  assert.deepEqual(r.body.ids, [v1.id]);
+  assert.equal(r.body.total, '20.00');
+  assert.doesNotMatch(JSON.stringify(r.body), /Private/);
+
+  assert.equal((await admin('GET', `/api/payers/${acme.id}/claims?from=yesterday`)).status, 400);
+  assert.equal((await admin('GET', `/api/payers/${acme.id}/claims?claim=Lost`)).status, 400);
+  assert.equal((await admin('GET', '/api/payers/999/claims')).status, 404);
+
+  // Batch: mark Acme's unsent claims as submitted; the company scheme's stays as it was.
+  r = await admin('POST', `/api/payers/${acme.id}/mark-submitted`, {});
+  assert.deepEqual(r.body, { updated: 2 });
+  assert.equal((await admin('GET', `/api/encounters/${a1.id}`)).body.claim.status, 'Submitted');
+  assert.equal((await admin('GET', `/api/encounters/${v1.id}`)).body.claim.status, 'Not submitted');
+  assert.equal((await admin('GET', `/api/payers/${acme.id}/claims?claim=Not+submitted`)).body.count, 0);
+  assert.deepEqual((await admin('POST', `/api/payers/${acme.id}/mark-submitted`, {})).body, { updated: 0 }, 'running it twice changes nothing');
+
+  // Editing a layout, and staff cannot change payers.
+  r = await admin('PUT', `/api/payers/${acme.id}`, { layout: { ...acmeLayout, columns: acmeLayout.columns.slice(1) } });
+  assert.equal(r.body.layout.columns.length, 3);
+  assert.deepEqual(r.body.aliases, ['ACME HMO'], 'fields left out are kept');
+  await admin('POST', '/api/users', { full_name: 'Staff Two', username: 'staff2', role: 'staff', password: 'staffpass123' });
+  const staff = client();
+  await staff('POST', '/api/login', { username: 'staff2', password: 'staffpass123' });
+  assert.equal((await staff('POST', '/api/payers', { name: 'Sneaky', kind: 'insurer' })).status, 403);
+  assert.equal((await staff('GET', `/api/payers/${volta.id}/claims`)).status, 200, 'staff can still prepare claims');
 });

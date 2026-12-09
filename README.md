@@ -57,6 +57,26 @@ automatically every 2 minutes, up to 5 times, and can be retried by hand.
 Real sending needs an account with an SMS company; adding one is a single entry
 in `lib/sms.js`. Set the country calling code (233 for Ghana) in Settings.
 
+## Claim files for each insurer or company scheme
+
+Every insurer and company scheme wants claims in its own layout. In
+**Settings → Insurers and company schemes** the administrator adds each one
+and chooses the columns of its claim file: what each column contains, its
+order, its heading, the date format, and any fixed text such as a provider
+code. Records are matched by the insurer / scheme name typed on them; add the
+other spellings staff use, so that no claim is missed. A name can belong to
+only one payer, so no record can be claimed twice.
+
+On the **Claims** page, pick the payer and the dates to get:
+- a spreadsheet (CSV, opens in Excel) in that payer's layout;
+- a printable claim sheet with column totals, a declaration, and spaces for
+  the pharmacist's signature and the pharmacy stamp;
+- a button to mark those claims as submitted once they are sent.
+
+Company schemes start with columns that leave out complaints, diagnoses and
+medicines, because an employer normally should not see them. The editor
+warns if they are added back. Each export is written to the audit log.
+
 ## Run it on a pharmacy computer
 
 1. Install Node.js 22.13 or newer from https://nodejs.org (one time).
