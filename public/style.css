@@ -136,6 +136,13 @@ dl.kv dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .atts img { width: 190px; height: 140px; object-fit: cover; border: 1px solid var(--line); border-radius: 6px; display: block; background: #fff; }
 .atts .pdf { display: grid; place-items: center; width: 190px; height: 140px; border: 1px solid var(--line); border-radius: 6px; font-weight: 700; color: var(--muted); text-decoration: none; }
 .atts figcaption { margin-top: .3rem; overflow-wrap: anywhere; }
+.exhibit-h { display: flex; justify-content: space-between; font-size: .8rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--brand); border-bottom: 2px solid var(--brand); padding-bottom: .3rem; margin-bottom: .6rem; }
+.bundle-index .index td { vertical-align: top; padding: .45rem .6rem; }
+.exhibit-file { margin-bottom: 1.2rem; }
+.exhibit-file img { max-width: 100%; max-height: 80vh; border: 1px solid var(--line); }
+pre.stored { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .72rem; background: #f7f9f8; border: 1px solid var(--line); border-radius: 6px; padding: .6rem; }
+.howto li { margin-bottom: .7rem; }
+.howto code, .exhibit code { overflow-wrap: anywhere; font-size: .8rem; background: #f1f4f3; padding: .05rem .3rem; border-radius: 4px; }
 .sigshow img { max-width: 300px; width: 100%; border-bottom: 1px solid var(--ink); display: block; }
 #toast { position: fixed; left: 50%; bottom: 1.5rem; transform: translateX(-50%); z-index: 20; max-width: 92vw; }
 #toast div { background: #17231f; color: #fff; padding: .7rem 1.1rem; border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.25); }
@@ -155,5 +162,8 @@ dl.kv dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .sign div { border-top: 1px solid #000; padding-top: .3rem; font-size: 9.5pt; }
   .claimsheet .sign { grid-template-columns: repeat(3, 1fr); }
   .claimsheet table { font-size: 8.5pt; }
+  .exhibit { break-before: page; }
+  .exhibit-file { break-inside: avoid; }
+  pre.stored { font-size: 7pt; }
   a { color: inherit; text-decoration: none; }
 }

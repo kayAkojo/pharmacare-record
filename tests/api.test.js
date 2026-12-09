@@ -349,3 +349,28 @@ test('attachments and on-screen signatures: locked, typed by content, checked', 
   v = (await admin('GET', '/api/verify')).body;
   assert.ok(v.problems.some((p) => p.startsWith(`Attachment #${fileId}`)), JSON.stringify(v.problems));
 });
+
+test('evidence bundle: exact stored text, audit entries, integrity, logged', async () => {
+  const admin = client();
+  assert.equal((await admin('POST', '/api/login', { username: 'admin', password: PW })).status, 200);
+  const pat = (await admin('POST', '/api/patients', { full_name: 'Evidence Patient' })).body;
+  const rec = (await admin('POST', '/api/encounters', { patient_id: pat.id, type: 'Minor ailment consultation', complaint: 'Ama’s cough — “dry”' })).body;
+  await admin('POST', `/api/encounters/${rec.id}/addenda`, { text: 'Called back: better.' });
+
+  const ev = (await admin('GET', `/api/encounters/${rec.id}/evidence`)).body;
+  assert.equal(crypto.createHash('sha256').update(ev.stored, 'utf8').digest('hex'), ev.content_hash);
+  assert.deepEqual(ev.audit_entries.map((a) => a.action), ['record.create', 'addendum.create']);
+  assert.equal(JSON.parse(ev.audit_entries[0].detail).content_hash, ev.content_hash, 'the log entry holds the same fingerprint');
+  assert.match(ev.audit_entries[0].hash, /^[0-9a-f]{64}$/);
+  assert.equal(typeof ev.integrity.ok, 'boolean');
+  assert.equal(ev.prepared_by, 'Test Pharmacist (PA-1)');
+
+  // The downloaded text is byte-for-byte what was fingerprinted (accents and quotes included).
+  const r = await admin('GET', `/api/encounters/${rec.id}/stored`);
+  assert.match(r.type, /text\/plain/);
+  assert.equal(crypto.createHash('sha256').update(Buffer.from(r.text, 'utf8')).digest('hex'), ev.content_hash);
+
+  const after = (await admin('GET', `/api/encounters/${rec.id}`)).body;
+  assert.ok(after.audit.some((a) => a.action === 'evidence.prepare'), 'preparing a bundle is logged');
+  assert.equal((await admin('GET', '/api/encounters/999999/evidence')).status, 404);
+});

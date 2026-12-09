@@ -752,8 +752,36 @@ route('POST', '/api/templates/:tid/review', (ctx) => {
 route('GET', '/api/encounters', (ctx) => listEncounters(ctx.query));
 route('POST', '/api/encounters', (ctx) => createEncounter(ctx.user, ctx.body));
 
-route('GET', '/api/encounters/:id', (ctx) => {
+route('GET', '/api/encounters/:id', (ctx) => encounterDetail(Number(ctx.params.id)));
+
+route('GET', '/api/encounters/:id/stored', (ctx) => {
+  const e = db.prepare('SELECT ref, content FROM encounters WHERE id = ?').get(Number(ctx.params.id));
+  if (!e) throw new HttpError(404, 'Record not found.');
+  ctx.res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': `attachment; filename="${e.ref}.txt"` });
+  ctx.res.end(e.content);
+});
+
+/** Everything needed to prove one record in court, gathered at one moment. */
+route('GET', '/api/encounters/:id/evidence', (ctx) => {
   const id = Number(ctx.params.id);
+  const detail = encounterDetail(id);
+  const e = db.prepare('SELECT content FROM encounters WHERE id = ?').get(id);
+  const entries = db.prepare("SELECT id, at, username, action, detail, prev_hash, hash FROM audit_log WHERE entity = 'encounter' AND entity_id = ? ORDER BY id").all(id);
+  const sealEntry = detail.timestamp ? db.prepare('SELECT id, at, hash FROM audit_log WHERE id = ?').get(detail.timestamp.audit_id) : null;
+  const check = verifyIntegrity();
+  audit(ctx.user, 'evidence.prepare', 'encounter', id, { ref: detail.content.ref, integrity_ok: check.ok });
+  return {
+    ...detail,
+    stored: e.content,
+    audit_entries: entries,
+    seal_entry: sealEntry,
+    integrity: { ok: check.ok, problems: check.problems, records: check.records, audit_entries: check.audit_entries, seal: check.seal, checked_at: check.checked_at },
+    prepared_by: authorOf(ctx.user),
+    prepared_at: now(),
+  };
+});
+
+function encounterDetail(id) {
   const e = db.prepare('SELECT * FROM encounters WHERE id = ?').get(id);
   if (!e) throw new HttpError(404, 'Record not found.');
   return {
@@ -768,7 +796,7 @@ route('GET', '/api/encounters/:id', (ctx) => {
     timestamp: recordTimestamp(id),
     attachments: db.prepare(`SELECT ${ATTACHMENT_COLUMNS} FROM attachments WHERE encounter_id = ? ORDER BY id`).all(id),
   };
-});
+}
 
 route('POST', '/api/encounters/:id/addenda', (ctx) => {
   const id = Number(ctx.params.id);

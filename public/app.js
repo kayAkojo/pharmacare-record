@@ -98,7 +98,7 @@ async function render() {
   const [pathPart, queryPart] = hash.slice(1).split('?');
   const seg = pathPart.split('/').filter(Boolean);
   if (!S.payerData) S.payerData = await api('GET', '/api/payers').catch(() => null);
-  const active = '#/' + (seg[0] === 'claim-sheet' ? 'claims' : seg[0] === 'record' ? 'records' : seg[0] === 'patient' ? 'patients' : seg[0] || '');
+  const active = '#/' + (seg[0] === 'claim-sheet' ? 'claims' : seg[0] === 'record' || seg[0] === 'evidence' ? 'records' : seg[0] === 'patient' ? 'patients' : seg[0] || '');
   app.innerHTML = `
     <header class="top"><div class="top-in">
       <div class="brand">${esc(S.settings.pharmacy_name || 'PharmaCare Record')}<small>Consultation &amp; intervention records</small></div>
@@ -119,6 +119,7 @@ async function render() {
     else if (seg[0] === 'patient') await patientView(view, seg[1]);
     else if (seg[0] === 'claims') await claimsView(view);
     else if (seg[0] === 'claim-sheet') await claimSheetView(view, seg[1], q);
+    else if (seg[0] === 'evidence') await evidenceView(view, seg[1]);
     else if (seg[0] === 'settings') await settingsView(view);
     else view.innerHTML = '<p>Page not found.</p>';
   } catch (e) {
@@ -514,8 +515,8 @@ const kv = (pairs) => {
   return rows.length ? `<dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v === true ? 'Yes' : esc(v)}</dd>`).join('')}</dl>` : '';
 };
 
-async function recordView(view, id) {
-  const r = await api('GET', '/api/encounters/' + id);
+/** The printable record itself. In an evidence bundle (o.bundle) addenda and attachments are separate exhibits. */
+function recordDoc(r, o = {}) {
   const c = r.content, d = c.data, p = c.patient, s = S.settings;
   const lateMin = Math.round((new Date(c.recorded_at) - new Date(c.encounter_at)) / 60000);
   const rx = kv([['Prescriber', d.rx_prescriber], ['Facility', d.rx_facility], ['Type of problem', d.rx_problem_type], ['Problem identified', d.rx_problem],
@@ -523,9 +524,7 @@ async function recordView(view, id) {
   const vitals = kv([['Blood pressure', d.bp], ['Pulse', d.pulse], ['Temperature', d.temp], ['Blood glucose', d.glucose], ['Weight', d.weight]]);
   const files = (r.attachments || []).filter((a) => a.kind === 'file');
   const signed = d.signature ? (r.attachments || []).find((a) => a.kind === 'signature') : null;
-  view.innerHTML = `
-    <div class="row spread no-print" style="margin-bottom:1rem"><a href="#/records">← All records</a>
-      <div class="row"><a class="btn" href="#/patient/${p.id}">Patient history</a><button class="primary" id="print">Print / save as PDF</button></div></div>
+  return `
     ${r.intact ? '' : '<div class="note bad"><b>Warning:</b> this record no longer matches the fingerprint taken when it was saved. It may have been altered outside the application.</div>'}
     <div class="card">
       <div class="row spread"><div><b style="font-size:1.15rem">${esc(s.pharmacy_name)}</b><br>
@@ -560,8 +559,8 @@ async function recordView(view, id) {
         ${m.status === 'failed' ? `<p class="no-print"><button type="button" data-retry="${m.id}">Try sending again</button></p>` : ''}`).join('')}` : ''}
       <h3>Recorded by</h3>
       ${kv([['Name', c.recorded_by.full_name], ['Registration no.', c.recorded_by.licence_no], ['Role', c.recorded_by.role === 'staff' ? 'Pharmacy staff' : 'Pharmacist']])}
-      ${r.addenda.length ? `<h3>Addenda</h3>${r.addenda.map((a) => `<div class="note" style="margin-bottom:.5rem"><div class="small muted">${fmtDT(a.created_at)} — ${esc(a.author)}</div><div style="white-space:pre-wrap">${esc(a.text)}</div></div>`).join('')}` : ''}
-      ${files.length ? `<h3>Attachments</h3><div class="atts">${files.map((a) => `<figure>
+      ${!o.bundle && r.addenda.length ? `<h3>Addenda</h3>${r.addenda.map((a) => `<div class="note" style="margin-bottom:.5rem"><div class="small muted">${fmtDT(a.created_at)} — ${esc(a.author)}</div><div style="white-space:pre-wrap">${esc(a.text)}</div></div>`).join('')}` : ''}
+      ${!o.bundle && files.length ? `<h3>Attachments</h3><div class="atts">${files.map((a) => `<figure>
         ${a.mime.startsWith('image/') ? `<a href="/api/attachments/${a.id}" target="_blank" rel="noopener"><img src="/api/attachments/${a.id}" alt="${esc(a.filename)}"></a>` : `<a class="pdf" href="/api/attachments/${a.id}" target="_blank" rel="noopener">PDF</a>`}
         <figcaption><b>${esc(a.filename)}</b>${a.note ? ' · ' + esc(a.note) : ''}<br><span class="muted">${fmtDT(a.created_at)} · ${esc(a.author)} · ${Math.ceil(a.size / 1024)} KB</span></figcaption></figure>`).join('')}</div>` : ''}
       ${signed ? `<h3>Signature</h3><div class="sigshow"><img src="/api/attachments/${signed.id}" alt="Signature"><div class="small">Signed on screen by the ${esc(d.signature.signer.toLowerCase())} when the record was saved, ${fmtDT(signed.created_at)}.</div></div>` : ''}
@@ -571,6 +570,16 @@ async function recordView(view, id) {
       <p class="small muted">Locked on ${fmtDT(c.recorded_at)}. Any change to this record after that moment would change this fingerprint.</p>
       <p class="small">${r.timestamp ? `<b>Outside timestamp:</b> proven to exist by ${fmtDT(r.timestamp.gen_time)} (independent timestamp by ${esc(r.timestamp.tsa)}). <a class="no-print" href="/api/seals/${r.timestamp.id}/receipt">Download the receipt</a>` : '<span class="muted">Outside timestamp: not yet. The day’s records are timestamped by an independent service once a day.</span>'}</p>
     </div>
+`;
+}
+
+async function recordView(view, id) {
+  const r = await api('GET', '/api/encounters/' + id);
+  const c = r.content, p = c.patient;
+  view.innerHTML = `
+    <div class="row spread no-print" style="margin-bottom:1rem"><a href="#/records">← All records</a>
+      <div class="row"><a class="btn" href="#/patient/${p.id}">Patient history</a><a class="btn" href="#/evidence/${id}">Evidence bundle</a><button class="primary" id="print">Print / save as PDF</button></div></div>
+    ${recordDoc(r)}
 
     <form class="card no-print" id="addendum"><h2>Add an addendum</h2>
       <p class="small muted">Use this for corrections, follow-up results or anything learned later. The original stays as it was; your note is added below it with your name and the time.</p>
@@ -616,6 +625,61 @@ async function recordView(view, id) {
       recordView(view, id);
     } catch (err) { fail(err); $('#attachbtn').disabled = false; $('#attachstate').textContent = ''; }
   };
+}
+
+/** A court bundle for one record: an index, then each item as a lettered exhibit on its own page. */
+async function evidenceView(view, id) {
+  const r = await api('GET', `/api/encounters/${id}/evidence`);
+  const c = r.content, s = S.settings;
+  const files = r.attachments.filter((a) => a.kind === 'file');
+  const ts = r.timestamp;
+  const exhibits = [
+    ['A', 'Consultation record', 'The record as locked when it was saved, with its fingerprint.'],
+    ['B', `Addenda (${r.addenda.length})`, 'Notes added later. The original record is never changed.'],
+    ['C', `Attachments (${files.length})`, 'Scans and photos attached to the record, each with its fingerprint.'],
+    ['D', `Audit trail (${r.audit_entries.length} entries)`, 'Every action on this record, from the sealed log.'],
+    ['E', 'Fingerprints and outside timestamp', ts ? `Proof from ${ts.tsa} that the record existed by ${fmtDT(ts.gen_time)}.` : 'Not yet covered by an outside timestamp.'],
+    ['F', 'How to check it yourself', 'Plain steps anyone, including an expert, can follow.'],
+  ];
+  const ex = (letter, title, body) => `<section class="card exhibit"><div class="exhibit-h"><span>Exhibit ${letter}</span><span>${esc(c.ref)}</span></div><h2>${esc(title)}</h2>${body}</section>`;
+  view.innerHTML = `
+    <div class="row spread no-print" style="margin-bottom:1rem"><a href="#/record/${id}">← Back to the record</a>
+      <div class="row"><a class="btn" href="/api/encounters/${id}/stored">Download the exact stored text</a>${ts ? `<a class="btn" href="/api/seals/${ts.id}/receipt">Download the timestamp receipt</a>` : ''}<button class="primary" id="print">Print / save as PDF</button></div></div>
+    <section class="card bundle-index">
+      <p class="small muted" style="margin:0">EVIDENCE BUNDLE</p>
+      <h1 style="margin:.2rem 0">${esc(c.ref)}</h1>
+      <p><b>${esc(s.pharmacy_name)}</b><br><span class="small">${esc([s.pharmacy_address, s.pharmacy_phone, s.pharmacy_licence && 'Licence ' + s.pharmacy_licence].filter(Boolean).join(' · '))}</span></p>
+      ${kv([['Patient', c.patient.full_name], ['Consultation', `${c.type}, ${fmtDT(c.encounter_at)}`], ['Recorded by', `${c.recorded_by.full_name}${c.recorded_by.licence_no ? ' (' + c.recorded_by.licence_no + ')' : ''}`]])}
+      <h3>Index</h3>
+      <table class="index"><tbody>${exhibits.map(([l, t, d]) => `<tr><td><b>${l}</b></td><td><b>${esc(t)}</b><br><span class="small muted">${esc(d)}</span></td></tr>`).join('')}</tbody></table>
+      <div class="note ${r.integrity.ok ? 'ok' : 'bad'}" style="margin-top:1rem">${r.integrity.ok
+        ? `<b>Integrity check passed</b> when this bundle was prepared: ${r.integrity.records === 1 ? 'the 1 record' : `all ${r.integrity.records} records`} and ${r.integrity.audit_entries} log entries match their fingerprints.`
+        : `<b>The integrity check found problems</b> when this bundle was prepared:<ul>${r.integrity.problems.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`}</div>
+      <p class="small">Prepared ${fmtDT(r.prepared_at)} by ${esc(r.prepared_by)}.</p>
+    </section>
+    ${ex('A', 'Consultation record', recordDoc(r, { bundle: true }).replace('<div class="card">', '<div>'))}
+    ${ex('B', 'Addenda', r.addenda.length ? r.addenda.map((a) => `<div class="note" style="margin-bottom:.6rem"><div class="small muted">${fmtDT(a.created_at)} · ${esc(a.author)}</div><div style="white-space:pre-wrap">${esc(a.text)}</div></div>`).join('') : '<p>No addenda have been added to this record.</p>')}
+    ${ex('C', 'Attachments', files.length ? files.map((a, i) => `<div class="exhibit-file">
+      <p><b>C${i + 1}. ${esc(a.filename)}</b>${a.note ? ' · ' + esc(a.note) : ''}<br><span class="small">Added ${fmtDT(a.created_at)} by ${esc(a.author)} · ${Math.ceil(a.size / 1024)} KB</span><br><span class="small">Fingerprint (SHA-256): <span class="hash">${esc(a.sha256)}</span></span></p>
+      ${a.mime.startsWith('image/') ? `<img src="/api/attachments/${a.id}" alt="${esc(a.filename)}">` : `<p class="small">This PDF is provided as a separate file. Its fingerprint above lets anyone confirm it is the same file. <a class="no-print" href="/api/attachments/${a.id}?download=1">Download it</a></p>`}</div>`).join('') : '<p>No files are attached to this record.</p>')}
+    ${ex('D', 'Audit trail', `<p class="small">Each entry is sealed: its seal is a fingerprint of the entry together with the seal of the entry before it, so no entry can be removed or changed without breaking every seal after it.</p>
+      <div class="table-wrap"><table class="audit"><thead><tr><th>#</th><th>When</th><th>Who</th><th>What</th><th>Details</th><th>Seal</th></tr></thead><tbody>
+      ${r.audit_entries.map((a) => `<tr><td>${a.id}</td><td>${fmtDT(a.at)}</td><td>${esc(a.username || 'system')}</td><td>${esc(a.action)}</td><td class="hash">${esc(a.detail)}</td><td class="hash">${esc(a.hash.slice(0, 16))}…</td></tr>`).join('')}</tbody></table></div>`)}
+    ${ex('E', 'Fingerprints and outside timestamp', `
+      ${kv([['Record fingerprint (SHA-256)', r.content_hash], ['Matches the stored text now', r.intact ? 'Yes' : 'NO']])}
+      <h3>Outside timestamp</h3>
+      ${ts ? kv([['Timestamp service', ts.tsa], ['Time certified by the service', fmtDT(ts.gen_time) + ' (' + ts.gen_time + ')'], ['Fingerprint that was timestamped (the seal)', ts.seal],
+        ['Sealed log entry', `#${ts.audit_id}${r.seal_entry ? ', ' + fmtDT(r.seal_entry.at) : ''}`], ['Meaning', `The log entry for this record comes before entry #${ts.audit_id}, so the record existed by the certified time.`]])
+        : '<p>This record is not yet covered by an outside timestamp. One is made each day; print the bundle again tomorrow to include it.</p>'}
+      <h3>The exact stored text of the record</h3>
+      <p class="small">This is the text the record fingerprint was calculated from, character for character.</p>
+      <pre class="stored">${esc(r.stored)}</pre>`)}
+    ${ex('F', 'How to check it yourself', `<ol class="howto">
+      <li><b>The record has not been changed.</b> Download the exact stored text (button on this page, or ask the pharmacy for it) and calculate its SHA-256 fingerprint with any standard tool. On Windows: <code>certutil -hashfile record.txt SHA256</code>. The result must be <span class="hash">${esc(r.content_hash)}</span>.</li>
+      <li><b>The record was logged when it was saved.</b> In Exhibit D, the first entry (“record.create”) contains the same fingerprint, and each entry’s seal depends on the one before it.</li>
+      <li><b>The record existed by a certain date.</b> ${ts ? `The receipt from ${esc(ts.tsa)}, an independent timestamp service, certifies that seal <span class="hash">${esc(ts.seal)}</span> existed at ${esc(ts.gen_time)}. Check the receipt with OpenSSL: <code>openssl ts -verify -digest ${esc(ts.seal)} -in timestamp-${ts.id}.tsr -CAfile &lt;the service’s root certificate&gt;</code>.` : 'Once the outside timestamp is made, this step uses its receipt.'}</li>
+      <li><b>A full independent check.</b> The pharmacy can give an expert a copy of its database. Its built-in integrity check recalculates every fingerprint and every seal in the log.</li></ol>`)}`;
+  $('#print').onclick = () => window.print();
 }
 
 /** Read a file as base64. Big photos are shrunk to at most 2000 px wide/high first, to save space. */

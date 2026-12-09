@@ -211,6 +211,21 @@ async function day() {
     await shot('03b-attachment');
   });
 
+  await step('evidence bundle for a lawyer', async () => {
+    await go(`#/evidence/${recordId}`);
+    await waitFor(`document.querySelectorAll('.exhibit').length === 6`, 'six exhibits');
+    const text = await js(`return document.querySelector('#view').innerText;`);
+    for (const want of ['EVIDENCE BUNDLE', 'Integrity check passed', 'Original prescription', 'record.create', 'certutil -hashfile']) {
+      if (!text.includes(want)) throw new Error(`The bundle does not show "${want}".`);
+    }
+    await shot('03c-evidence-index');
+    await cdp('Emulation.setEmulatedMedia', { media: 'print' });
+    const pages = await js(`return [...document.querySelectorAll('.exhibit')].every((e) => getComputedStyle(e).breakBefore === 'page');`);
+    await cdp('Emulation.setEmulatedMedia', { media: '' });
+    if (!pages) throw new Error('Exhibits do not start on a new page when printed.');
+    return '6 exhibits, each on its own printed page';
+  });
+
   await step('claim file for the insurer', async () => {
     await go('#/claims');
     const href = await js(`const f = document.querySelector('#pclaim'); f.from.value = ''; f.dispatchEvent(new Event('input', { bubbles: true })); return document.querySelector('#psheet').getAttribute('href');`);
@@ -236,7 +251,7 @@ async function day() {
   await step('phone size: no sideways scrolling', async () => {
     await setWidth(375, true);
     const bad = [];
-    for (const h of ['#/', '#/new', `#/record/${recordId}`, '#/claims', '#/settings']) {
+    for (const h of ['#/', '#/new', `#/record/${recordId}`, `#/evidence/${recordId}`, '#/claims', '#/settings']) {
       await go(h);
       if (!(await noSideways())) bad.push(h);
     }
@@ -244,7 +259,7 @@ async function day() {
     await shot('07-phone-record');
     await setWidth(1280);
     if (bad.length) throw new Error('These pages scroll sideways on a phone: ' + bad.join(', '));
-    return '5 pages';
+    return '6 pages';
   });
 }
 
