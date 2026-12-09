@@ -1,0 +1,208 @@
+{
+  "_about": "Consultation templates. DRAFT content written from general guidance, not from your national Standard Treatment Guidelines. A pharmacist must check each template and approve it in Settings before relying on it. Editing anything in a template resets its approval. Check especially every number (temperatures, days, blood pressure and glucose levels).",
+  "templates": [
+    {
+      "id": "fever-malaria",
+      "name": "Fever / suspected malaria",
+      "type": "Minor ailment consultation",
+      "complaint_hint": "e.g. Fever and headache since yesterday",
+      "history_prompts": [
+        "When did the fever start? Highest temperature?",
+        "Malaria test (RDT) done here or elsewhere? Result?",
+        "Medicines already taken (antimalarials, paracetamol, herbal)?",
+        "Other symptoms: chills, headache, vomiting, diarrhoea, cough, rash?",
+        "Age, weight (children), pregnancy?"
+      ],
+      "danger_signs": [
+        "Confusion, unusual drowsiness or cannot be woken",
+        "Convulsions (fits) during this illness",
+        "Unable to drink or breastfeed, or vomits everything",
+        "Difficulty breathing or fast breathing",
+        "Very pale palms or yellow eyes",
+        "Dark (cola-coloured) urine or passing very little urine",
+        "Stiff neck",
+        "Pregnant",
+        "Baby under 2 months old",
+        "Fever lasting more than 7 days"
+      ],
+      "advice": "Drink plenty of fluids and rest. Take every dose of any treatment supplied, even after feeling better. Sleep under a treated mosquito net. Go to a clinic at once if any danger sign appears, or return if not better within 48 hours.",
+      "follow_up": "Return if not better in 48 hours"
+    },
+    {
+      "id": "cough-cold",
+      "name": "Cough, cold or sore throat",
+      "type": "Minor ailment consultation",
+      "complaint_hint": "e.g. Cough and runny nose for 3 days",
+      "history_prompts": [
+        "How long? Getting better or worse?",
+        "Fever? Sore throat? Ear pain?",
+        "Dry cough or bringing up phlegm? Colour?",
+        "Asthma, smoking, or contact with someone with TB?",
+        "Medicines already tried?"
+      ],
+      "danger_signs": [
+        "Difficulty breathing, fast breathing or chest drawing in",
+        "Noisy breathing (stridor) or wheeze that does not settle",
+        "Chest pain",
+        "Cough for more than 3 weeks",
+        "Coughing up blood",
+        "Night sweats or weight loss",
+        "Unable to swallow, or drooling",
+        "High fever for more than 3 days",
+        "Child unable to drink, very sleepy or had a fit"
+      ],
+      "advice": "Rest and drink plenty of warm fluids. Honey in warm water can ease a cough (not for babies under 1 year). Most coughs and colds are caused by viruses and get better without antibiotics; a cough can last 2 to 3 weeks. Come back or go to a clinic if breathing becomes difficult, fever lasts more than 3 days, or the cough lasts more than 3 weeks.",
+      "follow_up": "Return if not improving in 5 to 7 days"
+    },
+    {
+      "id": "diarrhoea",
+      "name": "Diarrhoea",
+      "type": "Minor ailment consultation",
+      "complaint_hint": "e.g. Watery stools 5 times since this morning",
+      "history_prompts": [
+        "How long? How many stools a day?",
+        "Watery, or with blood or mucus?",
+        "Vomiting? Able to drink?",
+        "Passing urine as usual?",
+        "Others at home or at work affected? Recent food or travel?"
+      ],
+      "danger_signs": [
+        "Blood in the stool",
+        "Sunken eyes, very thirsty or unable to drink",
+        "Passing little or no urine",
+        "Vomiting everything",
+        "Severe abdominal pain",
+        "High fever",
+        "Lasting more than 3 days",
+        "Baby under 6 months old",
+        "Very sleepy, weak or floppy"
+      ],
+      "advice": "Take oral rehydration solution (ORS) in small, frequent sips, and more after each loose stool. Keep eating; keep breastfeeding babies. Wash hands with soap after the toilet and before handling food. Go to a clinic at once if there is blood in the stool, the patient cannot drink, or becomes very sleepy.",
+      "follow_up": "Return if not better in 2 days"
+    },
+    {
+      "id": "urinary",
+      "name": "Urinary symptoms (burning, frequency)",
+      "type": "Minor ailment consultation",
+      "complaint_hint": "e.g. Burning when passing urine since yesterday",
+      "history_prompts": [
+        "Burning, needing to go often, or urgency? Since when?",
+        "Fever, back or side pain?",
+        "Blood in the urine? Unusual discharge?",
+        "Pregnant or could be pregnant?",
+        "How many similar episodes in the past year?"
+      ],
+      "danger_signs": [
+        "Fever, shivering or chills",
+        "Pain in the back or side (loin)",
+        "Vomiting",
+        "Blood in the urine",
+        "Pregnant",
+        "Male patient",
+        "Three or more episodes in the past year",
+        "Diabetes or weakened immunity",
+        "Unusual vaginal discharge"
+      ],
+      "advice": "Drink plenty of water. Take every dose of any treatment supplied. Go to a clinic at once if fever, back pain or vomiting develops, or return if not better within 48 hours.",
+      "follow_up": "Return if not better in 48 hours"
+    },
+    {
+      "id": "headache",
+      "name": "Headache",
+      "type": "Minor ailment consultation",
+      "complaint_hint": "e.g. Headache on and off for 2 days",
+      "history_prompts": [
+        "Where is the pain? How long? Sudden or gradual?",
+        "Fever? Stiff neck? Vomiting?",
+        "Recent head injury?",
+        "How often are painkillers taken in a week?",
+        "Known high blood pressure? Pregnant or recently given birth?"
+      ],
+      "danger_signs": [
+        "Sudden, severe headache (worst ever)",
+        "Fever with stiff neck or rash",
+        "Started after a head injury",
+        "Confusion, weakness, numbness or slurred speech",
+        "Changes in vision",
+        "Pregnant or recently given birth",
+        "Very high blood pressure today",
+        "Waking from sleep with headache, or worse every week"
+      ],
+      "advice": "Rest, drink enough water and eat regular meals. Do not take painkillers on more than a few days a week, as frequent use can itself cause headaches. Go to a clinic at once if the headache becomes sudden and severe, or comes with fever and stiff neck, weakness or confusion.",
+      "follow_up": "Return if not better in 3 days"
+    },
+    {
+      "id": "skin-rash",
+      "name": "Skin rash or itching",
+      "type": "Minor ailment consultation",
+      "complaint_hint": "e.g. Itchy rash on both arms for a week",
+      "history_prompts": [
+        "Where on the body? How long? Spreading?",
+        "Itchy, painful, or neither?",
+        "New medicine, soap, cream or food recently?",
+        "Others at home with the same rash?",
+        "Fever or feeling unwell?"
+      ],
+      "danger_signs": [
+        "Rash with fever and feeling unwell",
+        "Rash that does not fade when a glass is pressed on it",
+        "Blisters, peeling skin, or sores in the mouth or eyes",
+        "Started after a new medicine",
+        "Swelling of the face, lips or tongue, or difficulty breathing",
+        "Rapidly spreading redness, heat or pain",
+        "Large area of the body affected",
+        "Baby under 3 months old"
+      ],
+      "advice": "Keep the area clean and dry, and avoid scratching. Stop any new soap or cream that may have caused it. Stop any new medicine and go to a clinic at once if blisters, mouth sores or swelling appear. Return if it spreads or is not better in a week.",
+      "follow_up": "Return if not better in 1 week"
+    },
+    {
+      "id": "bp-check",
+      "name": "Blood pressure check",
+      "type": "Health screening / monitoring",
+      "complaint_hint": "e.g. Routine blood pressure check",
+      "history_prompts": [
+        "Known high blood pressure? Since when?",
+        "Medicines for blood pressure? Taking them every day?",
+        "Last reading and where?",
+        "Salt intake, smoking, alcohol, activity?",
+        "Diabetes, kidney or heart disease?"
+      ],
+      "danger_signs": [
+        "Reading 180/110 or higher",
+        "Chest pain",
+        "Severe headache",
+        "Shortness of breath",
+        "Weakness or numbness on one side, or difficulty speaking",
+        "Blurred or lost vision",
+        "Pregnant with a reading of 140/90 or higher"
+      ],
+      "advice": "Take blood pressure medicines every day as prescribed, even when feeling well. Cut down on salt, stay active, avoid smoking and limit alcohol. Have blood pressure checked again as advised. Go to a clinic at once if chest pain, severe headache, weakness or difficulty speaking occur.",
+      "follow_up": "Re-check in 2 to 4 weeks"
+    },
+    {
+      "id": "glucose-check",
+      "name": "Blood glucose check",
+      "type": "Health screening / monitoring",
+      "complaint_hint": "e.g. Routine sugar check",
+      "history_prompts": [
+        "Known diabetes? Since when?",
+        "Medicines or insulin? Taking them as prescribed?",
+        "Fasting or after food? When was the last meal?",
+        "Very thirsty, passing a lot of urine, losing weight?",
+        "Any problems with the feet?"
+      ],
+      "danger_signs": [
+        "Reading below 4.0 mmol/L",
+        "Reading above 15 mmol/L and feeling unwell",
+        "Confusion, drowsiness or fainting",
+        "Vomiting and unable to keep fluids down",
+        "Very thirsty, passing a lot of urine and losing weight",
+        "Fast or deep breathing, or fruity-smelling breath",
+        "Foot wound, ulcer or infection"
+      ],
+      "advice": "Take diabetes medicines as prescribed and eat regular meals. If sugar runs low (shaky, sweaty, confused), take a sugary drink at once, then food. Check feet every day for cuts and sores. Have sugar checked again as advised.",
+      "follow_up": "Re-check in 1 month"
+    }
+  ]
+}

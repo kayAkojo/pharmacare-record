@@ -244,7 +244,10 @@ async function newRecordView(view, q) {
       </div>
     </div>
     <form id="rec">
-      <div class="card"><h2>2. Consultation</h2><div class="grid">
+      <div class="card"><h2>2. Consultation</h2>
+      <div class="tplbar"><span class="small muted">Start from a template:</span><div class="chips" id="chips"></div></div>
+      <div id="tplnote"></div>
+      <div class="grid">
         ${f('Type', 'type', { options: L.types })}
         ${f('Date and time of consultation', 'encounter_at', { type: 'datetime-local', value: localNow(), max: localNow(), hint: 'Change only if recording after the event' })}
         ${f('Information given by', 'informant', { options: ['Patient in person', 'Parent / caregiver', 'Representative', 'By phone'] })}
@@ -257,7 +260,8 @@ async function newRecordView(view, q) {
         ${f('Allergies confirmed at this visit', 'allergy_check', { area: true, placeholder: 'e.g. Asked — none known' })}
         ${f('Danger signs / red flags found', 'red_flags', { area: true, wide: true, placeholder: 'e.g. None. Or: neck stiffness, blood in stool, breathlessness…' })}
       </div>
-      ${check('I asked about danger signs (red flags) for this condition', 'red_flags_screened')}
+      <div id="dangerbox"></div>
+      <div id="screenedbox">${check('I asked about danger signs (red flags) for this condition', 'red_flags_screened')}</div>
       <details><summary>Measurements (blood pressure, glucose, temperature…)</summary><div class="grid">
         ${f('Blood pressure (mmHg)', 'bp', { placeholder: '120/80' })}${f('Pulse (bpm)', 'pulse')}${f('Temperature (°C)', 'temp')}
         ${f('Blood glucose', 'glucose', { placeholder: 'e.g. 6.2 mmol/L fasting' })}${f('Weight (kg)', 'weight')}
@@ -355,6 +359,59 @@ async function newRecordView(view, q) {
   rec.fee_consult.oninput = rec.fee_medicines.oninput = total;
   total();
 
+  // --- condition templates
+  const templates = await api('GET', '/api/templates');
+  let tpl = null;
+  const answers = {}; // danger sign -> 'absent' | 'present'
+  let filled = { advice: '', follow_up: '' }; // what the template last put in, so we only replace untouched text
+  const defaults = { complaint: rec.complaint.placeholder, history: rec.history.placeholder };
+  const chips = $('#chips');
+  chips.innerHTML = templates.map((t, i) => `<button type="button" class="chip" data-t="${i}" aria-pressed="false">${esc(t.name)}</button>`).join('')
+    + '<button type="button" class="chip" data-t="" aria-pressed="true">None</button>';
+  const unasked = () => (tpl ? tpl.danger_signs.filter((s) => !answers[s]).length : 0);
+
+  const renderDanger = (focus) => {
+    const box = $('#dangerbox');
+    if (!tpl) { box.innerHTML = ''; return; }
+    const present = tpl.danger_signs.filter((s) => answers[s] === 'present');
+    const left = unasked();
+    box.innerHTML = `<div class="danger">
+      <div class="row spread"><h3 style="margin:0">Danger signs: ask about each one</h3>
+        <button type="button" id="allabsent" ${left ? '' : 'disabled'}>Mark the rest absent</button></div>
+      ${tpl.danger_signs.map((s, i) => `<div class="dsign ${answers[s] === 'present' ? 'on' : ''}"><span>${esc(s)}</span>
+        <div class="seg" role="group" aria-label="${esc(s)}">${['absent', 'present'].map((r) =>
+          `<button type="button" data-i="${i}" data-r="${r}" aria-pressed="${answers[s] === r}">${r === 'absent' ? 'Absent' : 'Present'}</button>`).join('')}</div></div>`).join('')}
+      <p class="small ${left ? 'muted' : ''}" style="margin:.6rem 0 0">${left ? `${left} not answered yet. Unanswered signs are recorded as “not asked”.` : 'All danger signs answered.'}</p>
+      ${present.length ? `<p class="note bad" style="margin:.6rem 0 0"><b>Danger sign present:</b> ${esc(present.join('; '))}. Consider referral, and record your decision below.</p>` : ''}
+    </div>`;
+    $$('.seg button', box).forEach((b) => (b.onclick = () => {
+      const s = tpl.danger_signs[b.dataset.i];
+      if (answers[s] === b.dataset.r) delete answers[s]; else answers[s] = b.dataset.r;
+      renderDanger([b.dataset.i, b.dataset.r]);
+    }));
+    $('#allabsent').onclick = () => { tpl.danger_signs.forEach((s) => { if (!answers[s]) answers[s] = 'absent'; }); renderDanger(); };
+    if (focus) $(`[data-i="${focus[0]}"][data-r="${focus[1]}"]`, box).focus();
+  };
+
+  const pickTemplate = (t) => {
+    tpl = t;
+    for (const k of Object.keys(answers)) delete answers[k];
+    $$('.chip', chips).forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.t === (t ? String(templates.indexOf(t)) : ''))));
+    rec.complaint.placeholder = (t && t.complaint_hint) || defaults.complaint;
+    rec.history.placeholder = t ? t.history_prompts.join('\n') : defaults.history;
+    rec.history.rows = t ? Math.max(3, t.history_prompts.length) : 2;
+    if (t) rec.type.value = t.type;
+    for (const k of ['advice', 'follow_up']) {
+      if (rec[k].value === filled[k]) { rec[k].value = (t && t[k]) || ''; filled[k] = rec[k].value; }
+    }
+    $('#screenedbox').hidden = !!t;
+    $('#tplnote').innerHTML = !t ? ''
+      : t.review ? `<p class="small muted" style="margin-top:0">Template approved by ${esc(t.review.reviewer)} on ${fmtD(t.review.reviewed_at)}.</p>`
+      : '<p class="note warn" style="margin-top:0">Draft template: not yet approved by a pharmacist (Settings → Consultation templates). Check the questions and advice yourself before relying on them. The record will show it was a draft.</p>';
+    renderDanger();
+  };
+  $$('.chip', chips).forEach((b) => (b.onclick = () => pickTemplate(b.dataset.t === '' ? null : templates[b.dataset.t])));
+
   rec.onsubmit = async (e) => {
     e.preventDefault();
     if (!patient) { toast('Choose or add the patient first.', true); window.scrollTo(0, 0); return; }
@@ -362,6 +419,12 @@ async function newRecordView(view, q) {
     body.patient_id = patient.id;
     body.encounter_at = body.encounter_at ? new Date(body.encounter_at).toISOString() : '';
     body.medicines = $$('#meds tr').map((tr) => Object.fromEntries($$('[data-m]', tr).map((i) => [i.dataset.m, i.value])));
+    if (tpl) {
+      body.template_id = tpl.id;
+      body.danger_checks = { ...answers };
+      const left = unasked();
+      if (left && !confirm(`${left} danger sign${left === 1 ? ' is' : 's are'} not answered and will be recorded as “not asked”. Save anyway?`)) return;
+    }
     if (!body.consent && !confirm('Consent is not ticked. Save the record anyway?')) return;
     $('#save').disabled = true;
     try {
@@ -419,6 +482,11 @@ async function recordView(view, id) {
       <h3>History</h3>
       ${kv([['Presenting complaint', d.complaint], ['Duration', d.duration], ['History / associated symptoms', d.history], ['Current medicines', d.current_meds],
         ['Allergies confirmed', d.allergy_check], ['Pregnancy / breastfeeding', d.pregnancy], ['Danger signs asked about', d.red_flags_screened ? 'Yes' : 'Not recorded'], ['Danger signs found', d.red_flags]])}
+      ${d.template ? `<h3>Template and danger-sign check</h3>
+        ${kv([['Template used', d.template.name], ['Template status', d.template.reviewed_by ? `Approved by ${d.template.reviewed_by} on ${fmtD(d.template.reviewed_at)}` : 'Draft: not approved by a pharmacist when this record was made']])}
+        <div class="table-wrap" style="margin:.5rem 0"><table><thead><tr><th>Danger sign asked about</th><th>Result</th></tr></thead><tbody>
+        ${d.danger_checks.map((x) => `<tr><td>${esc(x.sign)}</td><td>${x.result === 'present' ? '<b>PRESENT</b>' : x.result === 'absent' ? 'Absent' : 'Not asked'}</td></tr>`).join('')}
+        </tbody></table></div>` : ''}
       ${vitals ? '<h3>Measurements</h3>' + vitals : ''}
       ${rx ? '<h3>Prescription intervention</h3>' + rx : ''}
       <h3>Assessment and action</h3>
@@ -511,11 +579,21 @@ async function settingsView(view) {
   const admin = S.user.role === 'admin';
   const s = S.settings;
   const users = admin ? await api('GET', '/api/users') : [];
+  const templates = await api('GET', '/api/templates');
+  const canReview = S.user.role !== 'staff' && !!S.user.licence_no;
   const roleName = { admin: 'Administrator', pharmacist: 'Pharmacist', staff: 'Pharmacy staff' };
   view.innerHTML = `<h1>Settings</h1>
     <div class="card"><h2>Check that records are intact</h2>
       <p class="small muted">Every record is fingerprinted when saved, and every action is written to a sealed log where each entry locks the one before it. This check re-computes all of it.</p>
       <button id="verify">Run integrity check</button><div id="vresult" style="margin-top:.8rem"></div></div>
+    <div class="card"><h2>Consultation templates</h2>
+      <p class="small muted">Templates speed up common consultations. Each one must be checked by a pharmacist against your national treatment guidelines and approved here. Approvals are recorded under the pharmacist’s name. If a template’s content is changed, it goes back to draft and needs approving again.</p>
+      <div class="table-wrap"><table><thead><tr><th>Template</th><th>Status</th><th></th></tr></thead><tbody>
+      ${templates.map((t, i) => `<tr><td>${esc(t.name)}</td><td>${t.review
+        ? `<span class="badge ok">Approved</span> <span class="small muted">${esc(t.review.reviewer)}, ${fmtD(t.review.reviewed_at)}</span>`
+        : '<span class="badge warn">Draft: needs review</span>'}</td>
+        <td class="num"><button class="link" data-tview="${i}">${t.review || !canReview ? 'View' : 'Review'}</button></td></tr>`).join('')}
+      </tbody></table></div><div id="tdetail"></div></div>
     ${admin ? `<form class="card" id="pharm"><h2>Pharmacy details</h2><div class="grid">
       ${f('Pharmacy name', 'pharmacy_name', { value: s.pharmacy_name, required: true })}${f('Address', 'pharmacy_address', { value: s.pharmacy_address })}
       ${f('Phone', 'pharmacy_phone', { value: s.pharmacy_phone })}${f('Licence / registration no.', 'pharmacy_licence', { value: s.pharmacy_licence })}
@@ -549,6 +627,25 @@ async function settingsView(view) {
         : `<div class="note bad"><b>Problems found (${v.problems.length}):</b><ul>${v.problems.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>`;
     } catch (err) { fail(err); }
   };
+  const ul = (items) => `<ul class="small">${items.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`;
+  $$('[data-tview]').forEach((b) => (b.onclick = () => {
+    const t = templates[b.dataset.tview];
+    $('#tdetail').innerHTML = `<div class="note" style="margin-top:1rem"><h3 style="margin-top:0">${esc(t.name)}</h3>
+      <p class="small"><b>Type:</b> ${esc(t.type)}</p>
+      <p class="small"><b>Questions to ask:</b></p>${ul(t.history_prompts)}
+      <p class="small"><b>Danger signs:</b></p>${ul(t.danger_signs)}
+      <p class="small"><b>Standard advice:</b> ${esc(t.advice)}</p>
+      <p class="small"><b>Follow-up:</b> ${esc(t.follow_up)}</p>
+      ${t.review ? '' : canReview
+        ? '<button class="primary" id="approve">I have checked this template and approve it for use</button>'
+        : '<p class="small muted">Only a pharmacist with a registration number on their account can approve templates.</p>'}</div>`;
+    const approve = $('#approve');
+    if (approve) approve.onclick = async () => {
+      if (!confirm(`Approve “${t.name}” under your name, ${S.user.full_name}? This is recorded permanently.`)) return;
+      try { await api('POST', `/api/templates/${t.id}/review`, { hash: t.hash }); toast('Template approved.'); settingsView(view); } catch (err) { fail(err); }
+    };
+    $('#tdetail').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }));
   $('#mypw').onsubmit = async (e) => {
     e.preventDefault();
     try { await api('POST', '/api/me/password', readForm(e.target)); e.target.reset(); toast('Password changed.'); } catch (err) { fail(err); }

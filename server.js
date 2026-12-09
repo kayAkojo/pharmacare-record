@@ -11,12 +11,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { CONSULTATION_TYPES, canonical, loadTemplates, checkDangerSigns } = require('./lib/templates.js');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SESSION_HOURS = 12;
+const TEMPLATES_FILE = process.env.TEMPLATES_FILE || path.join(__dirname, 'templates', 'conditions.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const db = new DatabaseSync(path.join(DATA_DIR, 'pharmacy.db'));
@@ -108,6 +110,16 @@ CREATE TABLE IF NOT EXISTS audit_log (
   hash TEXT NOT NULL
 );
 
+-- A pharmacist's approval of one exact version of a consultation template.
+CREATE TABLE IF NOT EXISTS template_reviews (
+  template_id TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  user_id INTEGER NOT NULL,
+  reviewer TEXT NOT NULL,
+  reviewed_at TEXT NOT NULL,
+  PRIMARY KEY (template_id, content_hash)
+);
+
 CREATE INDEX IF NOT EXISTS idx_enc_patient ON encounters(patient_id);
 CREATE INDEX IF NOT EXISTS idx_enc_at ON encounters(encounter_at);
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity, entity_id);
@@ -128,30 +140,20 @@ CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log
 
 // ---------------------------------------------------------------- helpers
 
-const TYPES = [
-  'Minor ailment consultation',
-  'Prescription intervention',
-  'Medication review / counselling',
-  'Health screening / monitoring',
-  'Referral',
-  'First aid / emergency care',
-  'Other',
-];
+const TYPES = CONSULTATION_TYPES;
+let TEMPLATES;
+try {
+  TEMPLATES = loadTemplates(TEMPLATES_FILE, TYPES);
+} catch (e) {
+  console.error(`The consultation templates file has a problem, so the app cannot start:\n  ${e.message}`);
+  process.exit(1);
+}
 const PAYERS = ['Cash', 'Insurance', 'No charge'];
 const CLAIM_STATUSES = ['Not submitted', 'Submitted', 'Paid', 'Part paid', 'Rejected'];
 const ROLES = ['admin', 'pharmacist', 'staff'];
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const now = () => new Date().toISOString();
-
-/** JSON with keys sorted, so the same record always hashes to the same value. */
-function canonical(v) {
-  if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';
-  if (v && typeof v === 'object') {
-    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}';
-  }
-  return JSON.stringify(v === undefined ? null : v);
-}
 
 const auditHash = (r) =>
   sha(JSON.stringify([r.prev_hash, r.at, r.user_id ?? null, r.username, r.action, r.entity, r.entity_id ?? null, r.detail]));
@@ -217,6 +219,11 @@ function saveSettings(body) {
   const up = db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
   for (const k of SETTING_KEYS) if (body[k] !== undefined) up.run(k, str(body[k], 300));
 }
+
+const templateReview = (t) =>
+  db.prepare('SELECT reviewer, reviewed_at FROM template_reviews WHERE template_id = ? AND content_hash = ?').get(t.id, t.hash) || null;
+// Approving clinical content needs a pharmacist: not a staff member, and someone with a registration number.
+const canReviewTemplates = (u) => u.role !== 'staff' && !!u.licence_no;
 
 const publicUser = (u) => u && { id: u.id, username: u.username, full_name: u.full_name, role: u.role, licence_no: u.licence_no, active: u.active };
 
@@ -311,6 +318,23 @@ function createEncounter(user, b) {
   data.fee_consult = num(b.fee_consult);
   data.fee_medicines = num(b.fee_medicines);
   const total = Math.round((data.fee_consult + data.fee_medicines) * 100) / 100;
+
+  if (b.template_id) {
+    const tpl = TEMPLATES.find((t) => t.id === b.template_id);
+    if (!tpl) throw bad('That template is no longer available. Reload the page and choose again.');
+    const review = templateReview(tpl);
+    const c = checkDangerSigns(tpl, b.danger_checks);
+    data.template = {
+      id: tpl.id,
+      name: tpl.name,
+      content_hash: tpl.hash,
+      reviewed_by: review ? review.reviewer : '',
+      reviewed_at: review ? review.reviewed_at : '',
+    };
+    data.danger_checks = c.checks;
+    if (c.allAsked) data.red_flags_screened = true;
+    if (c.present.length && !data.red_flags) data.red_flags = c.present.join('; ');
+  }
 
   const recordedAt = now();
   let encounterAt = recordedAt;
@@ -532,6 +556,26 @@ route('PUT', '/api/patients/:id', (ctx) => {
   });
 });
 
+// --- consultation templates
+route('GET', '/api/templates', () => TEMPLATES.map((t) => ({ ...t, review: templateReview(t) })));
+
+route('POST', '/api/templates/:tid/review', (ctx) => {
+  const t = TEMPLATES.find((x) => x.id === ctx.params.tid);
+  if (!t) throw new HttpError(404, 'Template not found.');
+  if (!canReviewTemplates(ctx.user)) {
+    throw new HttpError(403, 'Only a pharmacist with a registration number on their account can approve templates.');
+  }
+  if (ctx.body.hash !== t.hash) throw new HttpError(409, 'This template has changed since you opened it. Reload the page and check it again.');
+  if (templateReview(t)) throw bad('This version of the template is already approved.');
+  return tx(() => {
+    const reviewer = `${ctx.user.full_name} (${ctx.user.licence_no})`;
+    db.prepare('INSERT INTO template_reviews (template_id,content_hash,user_id,reviewer,reviewed_at) VALUES (?,?,?,?,?)')
+      .run(t.id, t.hash, ctx.user.id, reviewer, now());
+    audit(ctx.user, 'template.review', 'template', null, { template_id: t.id, name: t.name, content_hash: t.hash });
+    return { ok: true };
+  });
+});
+
 // --- consultation records
 route('GET', '/api/encounters', (ctx) => listEncounters(ctx.query));
 route('POST', '/api/encounters', (ctx) => createEncounter(ctx.user, ctx.body));
@@ -738,7 +782,12 @@ function matchRoute(method, pathname) {
     const b = pathname.split('/');
     if (a.length !== b.length) continue;
     const params = {};
-    if (a.every((seg, i) => (seg.startsWith(':') ? ((params[seg.slice(1)] = b[i]), /^\d+$/.test(b[i])) : seg === b[i]))) return { r, params };
+    const ok = a.every((seg, i) => {
+      if (!seg.startsWith(':')) return seg === b[i];
+      params[seg.slice(1)] = b[i];
+      return seg === ':id' ? /^\d+$/.test(b[i]) : /^[a-z0-9-]{1,64}$/.test(b[i]);
+    });
+    if (ok) return { r, params };
   }
   return null;
 }

@@ -63,15 +63,15 @@ const RECORDS = [
   { p: 5, when: at(6, 9, 5), type: 'Referral', complaint: 'Chest tightness on walking for two days, worse this morning', duration: '2 days', history: 'Radiates to left arm. Sweating. Known hypertension.', bp: '176/104', pulse: '108', red_flags: 'Exertional chest pain radiating to arm, sweating, raised BP and pulse', red_flags_screened: true,
     assessment: 'Possible acute cardiac event. Not suitable for pharmacy management.', advice: 'Advised not to drive. Family member called. No medicine supplied.', referred: true, referral_to: 'Regional Hospital emergency department', referral_reason: 'Suspected cardiac chest pain — immediate',
     outcome: 'Referred', minutes: 12, fee_consult: 0, payer: 'No charge' },
-  { p: 4, when: at(3, 14, 20), type: 'Minor ailment consultation', complaint: 'Burning when passing urine, going more often', duration: '1 day', history: 'No fever, no back pain, no blood in urine. Not pregnant (asked).', pregnancy: 'Asked — neither', allergy_check: 'Asked — none known', red_flags: 'None', red_flags_screened: true,
+  { p: 4, template: 'urinary', when: at(3, 14, 20), type: 'Minor ailment consultation', complaint: 'Burning when passing urine, going more often', duration: '1 day', history: 'No fever, no back pain, no blood in urine. Not pregnant (asked).', pregnancy: 'Asked — neither', allergy_check: 'Asked — none known', red_flags: 'None', red_flags_screened: true,
     assessment: 'Uncomplicated lower urinary tract symptoms.', medicines: [{ name: 'Nitrofurantoin', strength: '100 mg MR capsules', directions: 'One twice daily with food for 3 days', qty: '6' }],
     advice: 'Drink plenty of fluids. Return or see a doctor if fever, back pain or no improvement in 48 hours.', follow_up: 'Return in 48 hours if no better', outcome: 'Treated at pharmacy', minutes: 10, fee_consult: 30, fee_medicines: 42, payer: 'Insurance', claim: 'Submitted' },
   { p: 0, when: at(1, 11, 30), type: 'Medication review / counselling', complaint: 'Started oral contraceptive last month; nausea and missed two pills', history: 'Takes pill at varying times. No other medicines.', pregnancy: 'Asked — neither', red_flags: 'None', red_flags_screened: true,
     assessment: 'Side effects likely related to timing. Missed-pill rules not understood.', advice: 'Take at bedtime with a snack. Missed-pill rules explained and written down. Phone reminder set.', follow_up: 'Review at next supply', outcome: 'Advice only — no medicine supplied', minutes: 15, fee_consult: 25, payer: 'Insurance' },
-  { p: 2, when: at(0, 8, 45), informant: 'Parent / caregiver', type: 'Minor ailment consultation', complaint: 'Mother reports fever and runny nose since last night', duration: '1 day', history: 'Eating and drinking. Playing normally. No rash, no vomiting, no fast breathing.', temp: '38.1', weight: '16', allergy_check: 'Mother confirms penicillin allergy', red_flags: 'None', red_flags_screened: true,
+  { p: 2, template: 'cough-cold', when: at(0, 8, 45), informant: 'Parent / caregiver', type: 'Minor ailment consultation', complaint: 'Mother reports fever and runny nose since last night', duration: '1 day', history: 'Eating and drinking. Playing normally. No rash, no vomiting, no fast breathing.', temp: '38.1', weight: '16', allergy_check: 'Mother confirms penicillin allergy', red_flags: 'None', red_flags_screened: true,
     assessment: 'Likely viral upper respiratory infection. No antibiotic indicated.', medicines: [{ name: 'Paracetamol', strength: '120 mg/5 mL suspension', directions: '10 mL every 6 hours when needed, max 4 doses a day', qty: '100 mL' }],
     advice: 'Fluids and rest. Explained why an antibiotic is not needed. Return immediately if fast breathing, not drinking, drowsy or fever beyond 3 days.', follow_up: 'Return if not improving in 3 days', outcome: 'Treated at pharmacy', minutes: 10, fee_consult: 20, fee_medicines: 18, payer: 'Cash' },
-  { p: 1, when: at(0, 10, 10), type: 'Health screening / monitoring', complaint: 'Two-week blood pressure re-check', bp: '138/86', glucose: '7.1 mmol/L fasting', red_flags: 'None', red_flags_screened: true,
+  { p: 1, template: 'bp-check', when: at(0, 10, 10), type: 'Health screening / monitoring', complaint: 'Two-week blood pressure re-check', bp: '138/86', glucose: '7.1 mmol/L fasting', red_flags: 'None', red_flags_screened: true,
     assessment: 'Improved since last visit. Now taking evening doses with pill box.', advice: 'Continue. Praised adherence. Next check in one month.', follow_up: 'Re-check in 1 month', outcome: 'Advice only — no medicine supplied', minutes: 10, fee_consult: 25, payer: 'Insurance' },
 ];
 
@@ -86,9 +86,15 @@ async function seed() {
       currency: 'GHS', default_fee: '20', full_name: 'Ama Asante', licence_no: 'DEMO-PA-1234', ...LOGIN,
     });
     const ids = [];
+    const tpls = await call('GET', '/api/templates');
     for (const p of PATIENTS) ids.push((await call('POST', '/api/patients', p)).id);
     for (const r of RECORDS) {
-      const { p, when, claim, ...fields } = r;
+      const { p, when, claim, template, ...fields } = r;
+      const tpl = template && tpls.find((t) => t.id === template);
+      if (tpl) {
+        fields.template_id = tpl.id;
+        fields.danger_checks = Object.fromEntries(tpl.danger_signs.map((s) => [s, 'absent']));
+      }
       const patient = PATIENTS[p];
       const out = await call('POST', '/api/encounters', {
         consent: true, ...fields, patient_id: ids[p], encounter_at: when,

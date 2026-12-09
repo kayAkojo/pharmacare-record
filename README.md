@@ -21,6 +21,26 @@ evidence and to claim payment.
   print a statement, download a CSV that opens in Excel.
 - **Printable record** — any record prints (or saves to PDF) with signature lines.
 
+## Condition templates
+
+The new-record form offers templates for common conditions: fever / suspected
+malaria, cough and cold, diarrhoea, urinary symptoms, headache, skin rash, blood
+pressure checks and blood glucose checks. Picking one fills in the questions to
+ask and the standard advice, and shows a checklist of danger signs, each marked
+**Absent** or **Present**. The record keeps which template was used and every
+danger-sign answer (unanswered ones are recorded as "not asked").
+
+**The templates are drafts.** They were written from general guidance, not from
+your national Standard Treatment Guidelines. A pharmacist must check each one in
+*Settings → Consultation templates* and approve it. Approval is recorded under
+the pharmacist's name and registration number; staff accounts and accounts
+without a registration number cannot approve. Until then the form and the saved
+record both say "Draft".
+
+The templates live in `templates/conditions.json`. Edit that file to change
+them (the app will refuse to start, with a message saying what is wrong, if
+the file is broken). Changing anything in a template sends it back to draft.
+
 ## Run it on a pharmacy computer
 
 1. Install Node.js 22.13 or newer from https://nodejs.org (one time).
@@ -35,6 +55,17 @@ copy of your records.
 
 To use it from other computers or tablets in the same pharmacy, start it with
 `HOST=0.0.0.0` and open `http://<that-computer's-IP>:3000` on the others.
+
+### Demo mode
+
+Double-click `demo.bat` (or `node demo.js`) for a separate database filled with
+made-up patients, at http://localhost:3001. The sign-in is printed in the window.
+To refresh the demo data, close it and delete the `PharmaCareDemo` folder in
+your user folder.
+
+### Tests
+
+    npm test
 
 ## Run it in the cloud
 

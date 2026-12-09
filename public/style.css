@@ -106,6 +106,20 @@ dl.kv { display: grid; grid-template-columns: 190px 1fr; gap: .3rem .9rem; margi
 dl.kv dt { color: var(--muted); }
 dl.kv dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .hash { font-family: Consolas, monospace; font-size: .78rem; overflow-wrap: anywhere; }
+.tplbar { display: flex; flex-wrap: wrap; gap: .5rem .7rem; align-items: center; margin-bottom: 1rem; }
+.chips { display: flex; flex-wrap: wrap; gap: .4rem; }
+.chip { font-size: .88rem; padding: .35rem .8rem; border-radius: 99px; }
+.chip[aria-pressed="true"] { background: var(--brand); border-color: var(--brand); color: #fff; }
+.danger { border: 1px solid var(--line); border-radius: 8px; padding: .8rem .9rem; margin-top: 1rem; }
+.dsign { display: flex; justify-content: space-between; gap: 1rem; align-items: center; padding: .45rem .5rem; border-bottom: 1px solid var(--line); }
+.dsign.on { background: var(--bad-soft); }
+.seg { display: flex; flex: none; }
+.seg button { border-radius: 0; padding: .35rem .8rem; font-size: .88rem; }
+.seg button:first-child { border-radius: 7px 0 0 7px; }
+.seg button:last-child { border-radius: 0 7px 7px 0; border-left: 0; }
+.seg button[aria-pressed="true"][data-r="absent"] { background: var(--ok-soft); color: var(--ok); border-color: var(--ok); }
+.seg button[aria-pressed="true"][data-r="present"] { background: var(--bad); color: #fff; border-color: var(--bad); }
+@media (max-width: 600px) { .dsign { flex-direction: column; align-items: flex-start; gap: .4rem; } }
 .auth { max-width: 460px; margin: 6vh auto; padding: 0 1rem; }
 .auth h1 { text-align: center; color: var(--brand); }
 .auth .grid { grid-template-columns: 1fr; }

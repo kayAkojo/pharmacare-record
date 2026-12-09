@@ -4,6 +4,11 @@
   "description": "Consultation and intervention records for community pharmacies",
   "private": true,
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=22.13" }
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
 }
