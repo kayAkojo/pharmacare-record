@@ -24,6 +24,8 @@ const backup = require('./lib/backup.js');
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+// Hosted behind HTTPS: COOKIE_SECURE=1 marks the sign-in cookie HTTPS-only and asks browsers to always use HTTPS.
+const COOKIE_SECURE = process.env.COOKIE_SECURE === '1';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const SESSION_HOURS = 12;
 const TEMPLATES_FILE = process.env.TEMPLATES_FILE || path.join(__dirname, 'templates', 'conditions.json');
@@ -376,7 +378,7 @@ function startSession(req, res, userId) {
   db.prepare('INSERT INTO sessions (token_hash,user_id,expires_at,last_seen) VALUES (?,?,?,?)').run(
     sha(token), userId, Date.now() + SESSION_HOURS * 3600 * 1000, Date.now()
   );
-  const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+  const secure = COOKIE_SECURE || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
   res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_HOURS * 3600}${secure}`);
 }
 
@@ -1503,6 +1505,7 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  if (COOKIE_SECURE) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
   res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'");
   const url = new URL(req.url, 'http://localhost');
   if (!url.pathname.startsWith('/api/')) {
@@ -1621,4 +1624,8 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
 server.listen(PORT, HOST, () => {
   console.log(`PharmaCare Record is running:  http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   console.log(`Data is stored in: ${DATA_DIR}`);
+  if (process.env.BACKUP_DIR) console.log(`Daily backups go to: ${process.env.BACKUP_DIR}`);
+  if (!['127.0.0.1', 'localhost', '::1'].includes(HOST) && !COOKIE_SECURE) {
+    console.log('WARNING: other devices can reach this server. If it is on the internet, put it behind HTTPS and set COOKIE_SECURE=1.');
+  }
 });

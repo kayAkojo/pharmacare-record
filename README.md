@@ -117,12 +117,27 @@ Requirements for a cloud deployment:
 - Mount a persistent volume at `/data` (otherwise records vanish on redeploy).
 - Serve it over **HTTPS** (all the hosts above do this for you).
 - Hosts without a persistent disk (e.g. serverless platforms) are not suitable as-is.
+- Run **one copy only**: the database is a single SQLite file.
+- Mount a second volume at `/backups` (ideally a different disk) for the daily backups.
+- The host's health check can call `/api/health`.
 
-| Variable   | Default      | Meaning                                   |
-|------------|--------------|-------------------------------------------|
-| `PORT`     | `3000`       | Port to listen on                         |
-| `HOST`     | `127.0.0.1`  | `0.0.0.0` to accept other devices         |
-| `DATA_DIR` | `./data`     | Where the database lives                  |
+Nothing is deployed yet: these are ready for when you choose a host.
+
+| Variable        | Default          | Meaning                                                             |
+|-----------------|------------------|---------------------------------------------------------------------|
+| `PORT`          | `3000`           | Port to listen on                                                   |
+| `HOST`          | `127.0.0.1`      | `0.0.0.0` to accept other devices                                   |
+| `DATA_DIR`      | `./data`         | Where the database lives                                            |
+| `BACKUP_DIR`    | (Settings)       | Daily backup folder; overrides the one chosen in Settings          |
+| `COOKIE_SECURE` | off (`1` in Docker) | `1` behind HTTPS: HTTPS-only sign-in cookie and HSTS             |
+| `TZ`            | computer's zone (`Africa/Accra` in Docker) | Dates on records, claims and backups     |
+| `TSA_URLS`      | DigiCert, Sectigo | Outside timestamp services, comma-separated, or `off`             |
+| `TEMPLATES_FILE`| `templates/conditions.json` | Condition templates file                                 |
+
+Command-line helpers (run in the app folder, with the same `DATA_DIR`):
+
+    node server.js --check-backup <file>   # test a backup without restoring it
+    node server.js --reset-2fa <username>  # lost phone and recovery codes
 
 ## Using records as evidence — good habits
 
