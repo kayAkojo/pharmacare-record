@@ -1,7 +1,9 @@
 # HANDOFF: PharmaCare Record
 
 Community pharmacy consultation records: locked, named, timed and sealed, for evidence and claims.
-Plain Node.js 22.13+ with built-in SQLite, no dependencies. Repo: github.com/kayAkojo/pharmacare-record (private).
+Plain Node.js 22.13+ with built-in SQLite, no dependencies. Repo: github.com/kayAkojo/pharmacare-record (public since 2026-12-09, entered in Anthropic's
+Claude Student Builds form; history was scanned for secrets and personal details first: clean).
+Never commit real patient data, keys or `.env` files: anyone can read this repo.
 The 20-step plan is in PLAN.md; all 20 steps are done (2026-12-09).
 
 ## What's working (2026-12-09)
@@ -22,7 +24,7 @@ The 20-step plan is in PLAN.md; all 20 steps are done (2026-12-09).
   30 minutes idle (Settings, 5–240) keeping unsaved typing for the same person.
 - **Running:** daily backup into a folder set in Settings (keeps 30; each copy is test-restored at once;
   dashboard warns when off, failing or over 2 days old). Desktop icon + start with Windows via
-  `scripts/windows/install-shortcuts.ps1` (not yet run on the owner's computer). Phone and tablet pass:
+  `scripts/windows/install-shortcuts.ps1` (run on the owner's computer 2026-12-09). Phone and tablet pass:
   12 pages at 375 and 768 px, no sideways scrolling, every tap target at least 40 px.
 - **Cloud-ready, not deployed:** COOKIE_SECURE, BACKUP_DIR, TZ, health check, Docker volumes (README table).
 - **Demo mode:** `demo.bat` → http://localhost:3001, made-up data showing every feature.
@@ -33,8 +35,6 @@ The 20-step plan is in PLAN.md; all 20 steps are done (2026-12-09).
 - Check the adverse reaction report headings against the current national form.
 - Choose a backup folder (USB drive; turn on BitLocker for it, since backups hold patient records).
 - Turn on two-step sign-in for the administrator account.
-- Run the desktop icon installer once:
-  `powershell -ExecutionPolicy Bypass -File scripts\windows\install-shortcuts.ps1`
 - Real claim forms from each insurer / company scheme, to set up their layouts.
 - An SMS company account (sending is test mode only).
 - Deck placeholders: presenter name/date, price or pilot offer, contact details.
